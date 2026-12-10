@@ -1,0 +1,32 @@
+# 依赖与构建产物：都能从源码重新生成，不进仓库。
+node_modules/
+dist/
+*.vsix
+.vscode-test/
+
+# package-lock.json 不入库（有意，不是遗漏）。
+#
+# lockfile 会在每个依赖的 resolved 字段里写死取包用的 registry 地址。团队环境
+# 常用私有镜像，跑一次 npm install 就会把这些坐标写进文件；一旦入库，这个洞就
+# 会随每次 install 自己长回来。
+#
+# package.json 里依赖均为精确版本，lockfile 对本项目没有复现价值。
+package-lock.json
+
+# 一次性调试残留
+build/
+scripts/tmp/
+*.log
+*.tmp
+*.plain.tmp
+.DS_Store
+**/.mdlive/**
+
+# 项目根的一次性调试产物（导出试跑、imgpara/assets 探针等），与 .vscodeignore 同口径。
+# 注意这只管**根目录**：resources/docx-pipeline/README.md 是要入库的正常文档。
+/*.docx
+/*-probe.*
+/*probe.*
+# 图片落盘的默认目录（mdLive.imageFolder）。它装的是**用户文档的图**，不是本仓库的
+# 素材：早期探针在这里留过两张截图并误入库，已删除。这条规则防止再次混进来。
+assets/

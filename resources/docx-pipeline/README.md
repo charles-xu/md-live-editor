@@ -1,0 +1,44 @@
+# resources/docx-pipeline —— 内置 DOCX 导出管线
+
+Markdown → Word 的脚本与资产，随扩展打包，**无需任何外部安装**（除 pandoc 与 Chrome/Edge）。
+
+## 它是什么
+
+`md-live-editor` 的「导出为 Word…」完全由这个目录驱动：把 `.md`/`.mdtxt` 交给 `md2docx.mjs`，由它完成 mermaid → PNG、pandoc 转 OOXML、模板页眉页脚注入、目录域、结构自检。
+
+扩展在运行时通过 `findSkillScripts` 解析脚本位置：**优先用这个包内目录**；用户配置 `mdLive.docx.skillPath` 或环境变量 `MDLIVE_DOCX_SKILL` 可覆盖；`~/.pi/agent` 下的旧 skill 路径仅作回退（老工作区升级后仍可用）。
+
+## 组成
+
+| 路径 | 职责 |
+|---|---|
+| `scripts/md2docx.mjs` | 主入口：抽 front matter → mermaid 渲染 → pandoc → 页眉页脚 → 自检 |
+| `scripts/render-mermaid.mjs` | mermaid 块 → PNG（本地 Chrome/Edge 无头渲染，解析像素级质检） |
+| `scripts/build-reference.mjs` | style 档案 → reference.docx |
+| `scripts/extract-style.mjs` | 从用户 DOCX 抽取 style 档案 |
+| `scripts/make-reference.mjs` | 生成默认 reference.docx |
+| `scripts/validate-docx.mjs` | OPC 结构自检 |
+| `scripts/fetch-mermaid.mjs` | 一次性拉取 mermaid 库（只在重建 vendor/ 时用） |
+| `scripts/lib/` | 共享库：zip / page-furniture / docx-style / style-override / args |
+| `templates/reference.docx` | 无模板时的默认 Word 模板 |
+| `vendor/mermaid.min.js` | mermaid 12.1.0 运行库（render-mermaid 需要） |
+
+## 来源与更新
+
+这套脚本源自 `pi-docx-markdown` 技能的 `docx-markdown` skill（同一作者维护），本目录是它的**固化副本**：保证扩展在无 `.pi/agent` 环境也能开箱导出，并允许在插件侧修 bug（例如缩进 mermaid 围栏）。
+
+更新方式：从 skill 同步脚本时，把 `scripts/`、`templates/`、`vendor/` 三个子目录整块替换，并**对照本 README 检查是否有新成员**。改过脚本后必须跑：
+
+```
+npm run test:integration   # 真实 VS Code 里验证导出能用
+```
+
+> 警告：这些脚本不是本扩展的 TypeScript 源码，不会进 `npm run typecheck`。/ 修改后务必真机导出验证（模板 + 无模板都要）。
+
+## 本目录特有的修改（与上游 skill 的差异）
+
+- `render-mermaid.mjs` 与 `md2docx.mjs` 的 mermaid 围栏检测接受 `^[ \t]{0,3}````（带前导空格的缩进围栏），并在渲染前剥掉围栏自身的缩进——修复了曾有文档的 mermaid 图整个变成代码文本的问题。
+- `md2docx.mjs` 的 **独立图片段落居中**：图片段落由 pandoc 产成 `<w:pStyle w:val="BodyText">`，模板的 BodyText 若带缩进或左对齐，图片会被推向右侧甚至超出页边（只显示一部分）。导出时把「只含图、不含文字」的段落改为去样式引用 + 显式缩进归零 + 居中（`<w:jc w:val="center"/>`）。表格内的图片段落不受影响（用占位符保护 `<w:tbl>` 区域）。
+- **新增 `lib/style-override.mjs`**：把用户显式设过的字体 / 字号写进导出成品（设置覆盖模板那一档）。作用在**成品**而不是档案——档案是「这份文档本来长什么样」的记录，把临时偏好写进去会污染下次抽取。**关键约束**：OOXML 里 `<w:sz w:val="24"/>`（元素）是字号，而 `w:sz="4"`（属性）是表格边框粗细——一条通吃的正则会连边框一起改粗改细，且 Word 不报任何错。所以正则只认元素形态。
+- **新增 `lib/args.mjs`**：7 个脚本共用的命令行登记表。此前各脚本各写一套解析，口径互不相同，共同后果是**不报错而静默跑默认值**（`--reference ref.docx` 里的值落成位置参数被丢掉，导出照样成功，只是用错了模板）。
+- 重新同步上游时会覆盖这些修改，需留意。

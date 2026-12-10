@@ -1,0 +1,1120 @@
+# Markdown Live Editor · 变更日志
+
+Typora 式的**即时渲染** Markdown 编辑体验，跑在 VS Code 里，但比 Typora 多做一件关键的事：
+
+> **只改你真正编辑过的块。没动的块，字节不变。**
+
+这条不是口号，`npm test` 与真机集成测试会量给你看。
+
+状态：源文件安全、交互层、拼写检查、DOCX 导出、查找替换均已完成。
+541 个测试 + 宿主 smoke 全绿（真机集成测试另跑 `npm run test:integration`，需本机 VS Code）。
+
+本文只保留「为什么这么做」和结论。逐文件的改动清单看 git 历史，逐条实现细节看代码注释。
+
+---
+
+## 快速上手
+
+```bash
+npm install
+npm run build          # dist/extension.js + dist/webview.js + dist/webview.css
+npm test               # 541 个测试 + 宿主 smoke，约 45 秒
+```
+
+在本目录按 `F5`（`.vscode/launch.json` 已配好）。或：
+
+```bash
+code --extensionDevelopmentPath="$PWD" --disable-workspace-trust README.md
+```
+
+右键任意 `.md` → **Open With… → Markdown Live Editor**（`priority: "option"`，**不抢默认编辑器**）。
+
+---
+
+## 实测
+
+**序列化保真**（`test/roundtrip.realEditor.test.mjs`，真实 TipTap 编辑器）。
+9 篇文档（表格 / 列表 / front matter / mermaid / KaTeX / HTML 块 / `[toc]`）全部：渲染等价、
+0 个块被改写、空行分布不变。
+
+关键在**块级缝合**：只做「整篇比较」时，序列化器的空行分布与原文不同，永远判定为真实编辑，
+于是每次保存都重排整篇——这正是同类插件 git 差异脏的根因。按 markdown-it 顶层块配对、
+等价块保留原字节之后，9/9 抑制成功。
+
+**表格保真**（`test/tableFidelity.test.mjs`）：对齐读写一致且幂等；单元格内 `<br>`、转义竖线
+保留；列宽不写进 Markdown（所以不提供拖拽改列宽）；超出表头列数的单元格按 GFM 截断。
+
+**真机集成**（`npm run test:integration`）：单元测试跑在 jsdom、宿主 smoke 跑在 `vscode` 桩里，
+两者都看不到 CSP、bundle 解析与真实 `TextDocument`。所以还有一层跑在真实 VS Code 里
+（`@vscode/test-electron` 复用本机已装的 Code.exe，不下载第二份），断言渲染器零错误、
+外部 `WorkspaceEdit` 后仍零错误、保存后 `|------|`、`` ```mermaid ``、`- [ ]`、`<mark>`、
+`[toc]` 逐字节仍在。
+
+---
+
+## 架构：五道防线
+
+```
+webview (TipTap 3 / ProseMirror)          extension host (VS Code)
+─────────────────────────────────         ────────────────────────────────
+DocumentSyncController        ── edit ──▶  EditCoordinator（每文档串行队列）
+  一次只允许一条未确认编辑                    │
+  首个改动 0ms、后续 400ms 防抖               ▼
+  Ctrl+S 是屏障不是消息                   shouldSuppressWriteback()
+                                        ① 块级缝合 blockStitch.ts
+                                        ② 渲染等价 astEquivalent.ts
+  ◀── edit.ack ──  逐条确认             ③ 空行签名（preserve 模式）
+                                        ④ 裸 HTML 逐字节前置守卫
+                                              │
+                                              ▼
+                                        writeThrough()
+                                        ≥32KiB 走最小单区间替换 minimalEdit.ts
+                                        （边界避开 CRLF / 代理对）
+```
+
+| 模块 | 职责 |
+|---|---|
+| `sync/blockStitch.ts` | 按 markdown-it 顶层块行区间配对，等价块保留原字节 |
+| `sync/astEquivalent.ts` | 渲染等价 + 空行签名 + 裸 HTML 守卫 |
+| `sync/lossGuard.ts` | 行内 HTML 丢失清单，区分「只丢格式」与「改语义」 |
+| `sync/headings.ts` | 标题抽取（跳过围栏、识别 setext、跳过 front matter）+ slug |
+| `sync/minimalEdit.ts` | 最小单区间替换，UTF-16 边界安全 |
+| `sync/coordinator.ts` | 每文档串行队列，相邻 typing 编辑合并 |
+| `webview/syncController.ts` | 防抖、单条未确认、ack 重放、**保存屏障**、拆毁前 flush |
+| `webview/presentationState.ts` | 只允许 `{v, documentVersion, selection, scrollTop}` 等已知键 |
+| `webview/slashMenu.ts` | `/` 菜单 17 项，中文/英文/拼音检索，Esc 保留 `/` |
+| `webview/extensions/preservedHtml.ts` | HTML 块与注释原样保留 |
+| `webview/extensions/tableOfContents.ts` | `[toc]` 专用节点，序列化恒为 `[toc]`，列表实时派生 |
+| `webview/extensions/tableControls.ts` | 表格控制条 + 右键菜单项 + Tab 行为（一份动作表伺候两个入口） |
+| `webview/tableBarPlacement.ts` | 表格控制条的位置计算（纯几何，无 DOM），刻意可单测 |
+| `webview/extensions/mermaid.ts` | 源码 + 预览双栏，双击切源码 |
+| `webview/extensions/searchHighlight.ts` | 查找高亮（装饰，按 step map 重映射，不进 Markdown / 撤销栈） |
+| `webview/searchIndex.ts` | 文档拍平成「字符 → 文档位置」，跨块命中拒绝 |
+| `webview/searchQuery.ts` | 查询编译（字面 / 全词 / 正则）与替换展开，纯函数 |
+| `webview/searchPanel.ts` | 查找替换面板（`Ctrl+F` / `Ctrl+H`），只调 bridge，不认识 ProseMirror |
+| `webview/sourceIndent.ts` | 行缩进算术（纯函数），两个源码面板共用一份 |
+| `webview/sourcePanelKeys.ts` | 源码面板的按键（Tab / Shift+Tab / Enter），mermaid 侧 |
+| `extension/outline.ts` | 大纲 TreeView（数据源是 TextDocument，不是渲染器；无图标、显示未转义标题） |
+
+**权威归属**：可编辑源永远是 `TextDocument`；webview 只「提议」序列化结果；落盘全走
+`WorkspaceEdit`，保存、dirty、Git、格式化保持原生。大纲树也直接读 `TextDocument`。
+
+**撤销归属**：ProseMirror 独占文档内 undo 并吞掉 `Ctrl+Z` chord。若让它冒泡，workbench 会对
+`TextDocument` 二次撤销，每次撤销都触发「文件已被外部修改」。
+
+**内存**：`retainContextWhenHidden: true` —— 切走的 md 标签常驻（见下方「切文档慢」一节）。
+
+**派生内容不落盘**：`[toc]` 存的是字面标记，目录列表是 NodeView 里现算的。
+
+---
+
+## 设置
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `mdLive.imageFolder` | `assets` | 图片落盘目录，相对 md 文件；`${projectRoot}/assets` 锚到工作区根 |
+| `mdLive.blankLines` | `preserve` | `preserve`=不重排空行；`normalize`=保存时压成单空行 |
+| `mdLive.minimalEditThreshold` | `32768` | 达到此长度改用最小单区间替换 |
+| `mdLive.mermaid.theme` / `.look` | `redux-color` / `neo` | 与本机已验证的 mermaid 基线一致 |
+
+完整设置表（含 `mdLive.docx.*`、拼写、缩放、段距等）见 [README.md](README.md) §6。
+
+---
+
+## 已做 / 未做
+
+**已做**：即时渲染；标题/列表/任务列表/引用/代码块（lowlight）/表格（控制条增删行列、表头、
+整列对齐、Tab 移动）/KaTeX 行内与块级/Mermaid 双栏/HTML 块与注释原样保留/`[toc]` 目录；
+`/` 斜杠菜单 17 项；大纲 TreeView（真层级，点击跳转）；图片粘贴与拖拽落盘；链接 Ctrl+Click
+交宿主；行内 HTML 丢失告警横幅；**Focus / Typewriter 模式**；Typora 对齐快捷键；**内置英文
+拼写检查**；**DOCX 导出 + 模板库**（内置管线，独立安装可导出）；**脚注**；主题跟随 VS Code
+CSS 变量；nonce CSP 且**零 CDN**；不抢默认编辑器。
+
+**未做**：导出 PDF、Remote-SSH 与 vscode.dev、表格拖拽改列宽（Markdown 表达不了，故意不做）、
+单元格级表格保真、Zen 模式、markdownlint 自定义风格、wiki link、中文/多语言拼写检查。
+
+---
+
+## 许可与出处
+
+MIT。核心机制的设计取自 [concretios/markdown-for-humans](https://github.com/concretios/markdown-for-humans)
+（MIT）的 `minimalTextEdit` / `markdownAstEquivalence` / `documentSyncProtocol` 与它仓库里的
+`docs/ARCHITECTURE.md`；`minimalEdit.ts`、`blockStitch.ts`、`presentationState.ts` 的语义
+按其实现重写并标注来源。渲染层为 [TipTap 3](https://tiptap.dev)（`@tiptap/*` 整族钉死 3.35.0）。
+
+与 Typora 无任何关联，不使用其名称、代码或主题。Typora 闭源，本项目是独立实现。
+
+---
+
+## 开发历程
+
+### 第一篇修复：手测三条（2026-11-25）
+
+| 报的问题 | 结论 | 根因 → 修法 |
+|---|---|---|
+| 表格 Tab 到最后不加行 | 真缺陷 | `goToNextCell` 在最后一格返回 false → `TableControls` 接 Tab，末格 `addRowAfter()` |
+| mermaid 不渲染 | 真缺陷 | PM 的 DOM observer 把 NodeView 内注入的 svg 当文档外改动去「修复」，销毁重建 → `ignoreMutation: () => true` |
+| 输入 `-` 不自动变列表 | 大部分是假象 | 自检用 `execCommand('insertText')` 与 PM 三方打架。真坏的只有 `- [ ]`：TipTap 自带规则包出非法结构后静默失败 → 新增 `TaskListInput` |
+
+顺带修了回声守卫的时序：`lastApplied` 原来在 `applyEdit()` **之后**才写，而 VS Code 在
+applyEdit 内部就发变更事件，守卫漏判 → 整篇 `setContent` 重建。
+
+### 手敲围栏不出图（2026-11-25）
+
+根因不在 mermaid，在**节点类型**：手敲 `` ```mermaid `` + 回车生成的是 `codeBlock{language:"mermaid"}`，
+而预览逻辑只认 `mermaid` 节点。新增 `mermaidNormalize.ts`，在 `appendTransaction` 里归一。
+一层归一同时覆盖粘贴、输入法提交与程序化插入。
+
+### Ctrl+Z 在真机里失效（2026-11-25）
+
+自己写的「阻止 chord 冒泡」监听挂在 **window 捕获阶段**，从 window 往下走时事件还没到
+`view.dom` 就被吞了，ProseMirror 的 undo keymap 根本没机会跑。改成挂在 `view.dom` 上、
+只在 ProseMirror 之后阻止冒泡。
+
+顺带挖出第二个缺陷：`editor.commands.setContent()` 总会写一步历史，宿主推内容也走它，
+用户第一次 Ctrl+Z 撤的是「上一个外部状态」。抽出 `externalContent.ts`，用
+`setMeta('addToHistory', false)`，产品与测试共用同一函数。
+
+### 快捷键对齐 Typora（2026-11-25）
+
+`shortcuts.ts` 把 Typora 键位表实现成显式映射，落在 `editorProps.handleKeyDown`（ProseMirror
+的 `someProp` 先查它再遍历插件，所以有第一优先拒绝权）。**与 Typora 一致 15/15**
+（仅 `Ctrl+B/I/U` 时是 3/15）。新增设置 `mdLive.typoraShortcuts`。
+
+三个实现要点：Shift 会改变标点字符本身（`Ctrl+Shift+[` 送来的是 `{`），所以按物理键匹配；
+`Ctrl+Shift+P`、`Ctrl+P`、`Ctrl+W` 等 11 个 chord 列进放行名单，webview 是按键孤岛，必须显式让路；
+移动列用 `moveTableColumn`，要求先把光标提升成 `CellSelection`。
+
+### 大纲面板改真层级（2026-11-25）
+
+`getChildren` 写的是 `if (element || !this.document) return []` —— 对任何节点都返回空，
+VS Code 只能拿到一层。改为按节点返回子树，并新增纯函数 `buildHeadingTree`（跳级挂最近浅层
+祖先、两个 `#` 是兄弟、深层回浅层正确弹栈，四条规则都有测试）。
+
+**不要自己再注册 `DocumentSymbolProvider`**：VS Code 会合并所有 provider，每个标题会出现两遍。
+
+### 明确决定：不支持远程（2026-11-25）
+
+远程（SSH / WSL / Codespaces）与虚拟工作区（vscode.dev）是**明确的不支持项**。图片落盘、导出、
+原样保留的 HTML 块都依赖真实本地文件系统。落成三层：`capabilities` 声明 + selector 限定
+`scheme: file | untitled` + `resolveCustomTextEditor` 开头的运行时守卫（「Open With…」能绕开
+selector，而半工作的编辑器比直接拒绝更糟）。`test/manifest.test.mjs` 机器强制。
+
+### 从 Word / Excel 粘贴表格（2026-11-25）
+
+ProseMirror 的剪贴板管线本来就吃 HTML，内容零丢失。修了两个质量问题：Word/Excel 都不输出
+`<th>` 而 GFM 管道表必须有表头行 → 首行 `<td>` 提升为 `<th>`；`rowspan`/`colspan` 在 GFM 里
+无法表达 → **必须报警**（静默改变含义），经 `onPasteWarning` 进诊断。
+
+### 结构化选择（2026-11-25）
+
+`Ctrl+D` 选词 / `Ctrl+L` 选句 / `Ctrl+E` 选样式域 / `Ctrl+Alt+P` 选整块，重复按**升级**而不是缩回。
+中文分词用 `Intl.Segmenter`（正则会把整句当一个词，这是 CJK 编辑器最典型的错）。
+
+踩到两个「位置单位 vs 字符单位」的真 bug：`Node.text` 只在 Text 节点上存在；
+`$from.parentOffset` 数的是文档位置不是字符（原子节点占 1 位置 0 字符）。补了
+`positionToOffset` 与 `offsetToPosition` 的**互逆不变量测试**——一次覆盖所有偏移。
+
+### DOCX 导出 + 模板库（2026-11-25）
+
+**不重写 OOXML**：pandoc 是 docx 读写的唯一可靠通道。导出、建模板、选模板三个命令；
+模板 = 风格档案 `.style.json` + `.page/` sidecar（页眉页脚背景的 OOXML 部件），两者缺一不可
+（只提交档案不提交 sidecar 是最常见的坑，会让页眉页脚静默丢失）。
+
+编辑区右键菜单是**渲染层自绘**的（自定义编辑器拿不到宿主菜单），节点挂 `document.body`，
+绝不进 ProseMirror 视图树——外来子节点会造成伪 mutation、丢选区甚至视图重建。
+
+导出对话框只有三项（模板 / 章节号 / 输出路径），目录、页面、页边距回到设置里：把它们摆进
+对话框，对话框就长得像设置页。缺 pandoc / 缺脚本时对话框整个换成安装提示。
+
+抓到两个自己写的解析 bug：`indexOf('{')` 定位 JSON 会撞上回显命令行里的花括号（改成锚定
+行首单独的 `{`）；`docx.headings` 是个 map 不是数字，旧代码 `typeof !== 'number'` 直接
+`continue`，于是**计数比对静默失效**。
+
+### 脚注支持（2026-11-25）
+
+没有官方 `@tiptap/extension-footnote`，marked 也完全没有脚注支持。两个坑：块级 tokenizer 抢不到
+定义行（marked 的 `def` 规则排在扩展 tokenizer 之前）→ 改成**认领 `def` token**；
+marked 会把 `[^b]` 变成带 link mark 的假链接 → `collectRefReplacements` 同时识别两种形态。
+
+按**首次引用顺序**编号（与 pandoc / GitHub 一致），id 原样保留（重写序号等于改用户没碰过的文本）。
+导出成的是**真 Word 脚注**，不是正文里的方括号文本。
+
+### 导出时添加章节编号（2026-11-26）
+
+编号写进一份**临时副本**，源文件不动；不走 Word 的 `numbering.xml`（会跟自带编号的企业模板撞车）。
+主标题判定：**仅当 H1 是全文唯一的 H1 时**才算封面标题、不编号——第一版把「第一个 H1」当主标题，
+于是 `# 范围 / ## 术语 / # 附录` 这种把 H1 当章节用的文档输出成 `0.1`。
+
+临时副本必须与源**同目录**（`md2docx` 按 markdown 所在目录解析图片相对路径，丢到 `os.tmpdir()`
+会让所有图片静默丢失），落在 `<源目录>/.<名>.numbered.mdtxt`，导出后 `finally` 删除。
+
+### 导出「没反应」+ 任意扩展名 + mermaid 默认折叠（2026-11-26）
+
+导出命令原来用 `window.activeTextEditor` 找文档，而**自定义编辑器打开时它是 `undefined`**。
+解析顺序改为：显式参数 → 活动标签的 `input.uri` → `activeTextEditor`。
+
+「任意扩展名」：VS Code 的 `customEditors.selector` 只支持 glob、没有按 `languageId` 匹配的能力，
+所以 selector 放宽到 `*`（`priority: "option"` 不抢默认打开方式），运行时按 `languageId` 把关。
+
+mermaid 改成 Typora 约定：默认只显示图，**双击**展开源码，`Esc` 收起。`contentDOM` 必须一直
+留在 DOM 里（PM 靠它渲染节点内容），用 `display:none` 切换而不是移除。
+
+### 带模板导出误报失败（2026-11-26）
+
+文件其实生成完好，是扩展把成功判成了失败。根因：md2docx 带 style 档案时先打印 preflight JSON、
+再 echo 命令行、最后打印完整报告；旧 `locateJson` 用「第一个行首 `{` 到最后一个 `}`」横切，
+必然解析失败。改成按段找报告（每段做括号配平，从后往前选带 `out` 且带 `docx` 的那段）。
+
+顺带堵上反馈缺口：失败原来只写进对话框状态行，而对话框生活在可能被销毁的 webview 里——
+现在失败也走 `showErrorMessage`。
+
+### DOCX 管线内置（2026-11-27）
+
+脚本随扩展打包进 `resources/docx-pipeline/`，`findSkillScripts` 优先解析包内路径，旧 skill
+路径只作回退。还修掉：带前导空格的 mermaid 围栏（`^[ \t]{0,3}````）之前匹配不到，
+图整段被当代码文本留在 Word 里。
+
+### 拼写检查（英文，2026-11-27）
+
+VS Code 的拼写下划线走不进 custom editor 的 webview（ProseMirror 自己也关掉了 `spellcheck`），
+所以在渲染层内置。**只查英文**（CJK 无词界）。词表是 24 万词版本，预处理成按首字母分组的
+紧凑 JSON。纯渲染层，**绝不写进 .md**，undo 干净。
+
+两个实现要点：TipTap 会把 PluginKey 重命名成 `mle-spellcheck$`（带 `$`），要按前缀匹配；
+`Decoration.inline` 的第三参 attrs 存在 `dec.type.attrs` 而不是 `dec.attrs`。
+
+### 图片段落居中（2026-11-27）
+
+pandoc 给独立图片段落套 `BodyText`，模板若左对齐或带首行缩进，图会被推向右侧。修法：
+只含 `<w:drawing>` 不含文字的段落 → 去 pStyle + 缩进归零 + 居中；表格内的图先用占位符保护。
+**教训**：改 doc 内存后必须确认它真的 `parts.set` 回去了，否则一切 postprocess 都是假象。
+
+### 工具栏 + 「启动类型错误」根因（2026-11-27）
+
+工具栏组在 `main.ts` **模块顶层**构造，而构造回调读 `TYPORA_BINDINGS`；esbuild 折叠后它的
+`var` 初始化在文件较后位置 → 模块顶层执行时还是 `undefined` → 加载期抛 `TypeError`，
+整个 webview 崩溃。改成惰性 `buildToolbarGroups()`。
+**教训**：webview 主文件的模块顶层不能碰任何跨模块依赖做即时初始化。
+
+错误也接进了「输出」面板（激活失败、渲染错误、未捕获异常全部写入），不再只藏在 toast 里。
+
+### `Ctrl+.` 拼写修复：输入法的系统级热键（2026-11-27）
+
+查了三层才定案：VS Code 自己在 `textInputFocus` 下占了 `Ctrl+.`（`editor.action.quickFix`）；
+但决定性的一层是**输入法**——读 `HKCU\Control Panel\Input Method\Hot Keys` 发现
+`Ctrl+句号` 是中文输入法共有的「中英文标点切换」，注册在 Windows 的 IME 热键表里，
+**按键在到达任何应用程序之前就被消费**。日志证据链：`ctrl+z`/`ctrl+p` 都进了 webview，
+唯独 `ctrl+.` 一次都没有。主键位改 `Alt+.`，`Ctrl+.` 保留为备用。
+**教训**：「按键没反应」要在整条链上逐层验证（键盘 → 输入法 → 应用 → VS Code → webview），
+前三层在代码之外。
+
+### 交互全部就近显示（2026-11-27）
+
+超链接输入框原来走宿主的 `showInputBox`，画在窗口顶部，跟光标隔着一整个编辑器。改由渲染层
+绘制、**锚定在光标正下方**（放不下自动翻到上方）。拼写提示同样贴到错词下方而不是视口底部。
+`Ctrl+K` 的 `promptLink` 请求与 `link.apply` 消息整条删除。
+
+### 词典误标根因（2026-11-28）
+
+词表本身没问题，是构建脚本的过滤正则 `/^[a-z]{3,12}$/` 砍错了两头：丢掉 124 个 2 字母词与
+33,256 个 13+ 字母词（`is`/`of`/`documentation`/`configuration` 全被标红）。区间改 `{2,}`、
+去掉上界。顺带修：连字符复合词按段查（`well-known` → `well` + `known`）、驼峰专名按内部
+大写拆词、撇号同时支持 ASCII `'` 与印刷体 `’`。
+
+新增 `mdLive.spell.words` / `.flag`：**设置影响所有文件**，右键「忽略」只影响当前文件。
+
+### 导出三问（2026-11-28）
+
+1. **图片又缩进** → 懒续行：围栏紧跟列表项且中间没空行时，图被并进列表项段落继承缩进。
+   修法是在 `md2docx` 把替换结果摆成独立段落。修复过程被自己的测试抓到：初版归一化写在
+   `if (mmdCount)` 块里，于是纯图片文档完全没有这条保护。
+2. **导出慢** → Chrome 每次启动 4.3s，每块启动两次。`spawnSync` 改 `spawn` + Promise，
+   每启动用独立 `--user-data-dir`。结果按**下标**写回数组，保证报告顺序等于文档顺序。
+3. **打开文件失败** → `vscode.env.openExternal` 对本地文件不可用（详见下节）。
+
+### 打开本地文件：两次都坏在「命令形状」（2026-11-28）
+
+第一次：`openExternal` 对本地文件不可用，失败**完全静默**——VS Code 主进程里 shell 调用是
+detach 的，失败只以模态框出现，而且 `openExternal` **永远 resolve true**；交给 Electron shell
+的还是百分号编码 URI。
+
+第二次：改用 `cmd.exe /c start "" "路径"` —— **它本身就静默失败**。失败点不在 `start`，
+在 Node→cmd 这一跳：Node 把 `"path"` 转义成 `\"path\"`，而 cmd 的转义符是 `^`，不认 `\"`。
+`windowsVerbatimArguments` 也救不回来。
+
+**判据用「.txt 关联 notepad，数 notepad 进程」**（自制关联脚本会引入它自己的 cmd 解析，
+曾给出假信号）。实测表：`explorer.exe` 在逗号后无空格的路径上 3/3 失败；
+选定 **`rundll32 url.dll,FileProtocolHandler <纯路径>`**（真 exe + 纯路径 + 路径作为独立 argv，
+中间没有任何 shell 解析）。判据只看 `spawn` 事件、不看退出码。
+
+### 工具栏居中 + 字号缩放（2026-11-28 续二）
+
+居中不能给 `.mle-toolbar` 加 `justify-content: center`——收起按钮的 `margin-left: auto`
+会先吃掉全部剩余空间。拆成两层：`.mle-tb-row` 居中按钮，收起按钮留在行外贴最右。
+
+字号/段距缩放（后被「直接指定字号」取代）最大的风险是**缩错东西**：OOXML 里 `<w:sz w:val=` 是
+字号，而 `w:sz=` **属性**是表格边框粗细。正则只认元素形态，并单独写了成品级断言。
+
+### 代码块开关（2026-11-28 续三）
+
+两个独立毛病：**Ctrl+A 后关不掉** —— `isNodeActive` 要求「覆盖到的 codeBlock 长度 ≥ 选区长度」，
+而 ProseMirror 文档必以段落收尾且 `AllSelection` 一定把它包进选区，判定恒为 false。
+改成「覆盖到的块**全是**代码块」且末尾空段落不参与。**取消后回不到 markdown 标记** ——
+一是进去时就丢了（`**加粗**` 的星号没被带进代码块），二是出来时被转义。开时把选区的
+**Markdown 源码**写进代码块，关时再当 Markdown 解析一次。
+
+`setBlockType` 改**容器**节点（表格/引用/任务列表/mermaid）会**静默产出垃圾**、一次都不抛错。
+改用 `replaceWith`，把每块序列化成 Markdown 源码整块换成代码块；代码块与 mermaid 节点原样保留
+（否则越切越多层嵌套围栏）。
+
+### Mermaid 源码编辑的 Esc（2026-11-28 续四）
+
+监听挂在 NodeView 的 `dom` 上，但 keydown 的 target 是**持有焦点的元素**，而 `setMode(true)`
+会 `focus()` 到 contenteditable 根——`wrap` 是它的**后代**，事件从根往上冒泡，永远不经过 `wrap`。
+**现有测试为什么是绿的**：它把 Esc 直接派发到 `wrap`，绕过了真实冒泡路径。
+修法：改挂到插件（`addProseMirrorPlugins` → `handleKeyDown`），「关哪一个」按选区判断，
+只有真关掉了一张图才吞 Esc。
+
+### 导出提速落地：一个 Chrome 服务整篇（2026-11-28 续五）
+
+上一轮否掉 CDP 方案的判据错了。**旧实现自己在两个不同视口里量了两次**（量尺寸用默认视口，
+截图用 `--window-size`），所以「逐位复刻旧产物」是追不到的自相矛盾。换判据为**版面等价**：
+一个 Chrome 进程服务整篇文档（`--remote-debugging-port=0` + 手写 CDP 客户端，
+走 Node 24 内置 `WebSocket`，不引入 puppeteer），测量与截图同一个视口。
+
+5 图全流程 **39.5s → 8.6s**，同时活着的浏览器从 5 个降到 1 个。产出变化是**修好了**：
+宽图不再被 744px 容器压扁，PNG 更清晰，Word 版面基本没动。
+
+顺带：`md2docx.mjs` 里 4 处 `spawnSync('node', ...)` 改成 `process.execPath`——
+这条管线随插件分发，用户机器上没装 Node 就整条炸掉。
+
+### 滚轮缩放 + 一个藏了三轮的滚动容器缺陷（2026-11-28 续六）
+
+`.mle-host` 写了 `overflow-y: auto` 但**从不滚动**：`#live-editor` 没有任何高度，
+`height:100%` 解析成 `auto`。三处看起来毫不相干的症状其实是同一个根因：切标签回来滚动位置
+永远回顶部、打字机模式没反应、表格控制条一滚动就错位。**断的是「高度链路」这一层，
+症状却分散在三个模块。** 修法是 flex + `min-height: 0`。
+
+滚轮缩放用 CSS `zoom` 而不是 `font-size`（改 `font-size` 只带动文字，mermaid 的 SVG 是
+`width="100%"`，容器不变就一像素不动）；套在内容根而不是滚动容器；锚点用「先缩放、再量一次、
+补偿一次」而不是推导公式。**不加键盘快捷键**（`Ctrl+=`/`-`/`0` 已是 Typora 的标题级别语义）。
+
+顺带修真丢数据的缺陷：`vscode.setState` 是一个共享袋子，而 `parsePresentationState` 遇到未知
+顶层键就**整份拒绝**——用户点过一次「忽略此词」，下次切回选区与滚动位置就全丢。改成
+「顶层宽松、字段严格」，并让所有写入方走 `mergeState()`。
+
+### 表格操作入口改成 Typora 那样（2026-11-29 续七）
+
+先把控制条锚点从「表格」改到「指针」，**用户当场否掉**——控制条浮在单元格上挡视线。
+**教训：「离手近」不等于「不碍事」。** 最终方案：高频写操作（增删行列）走**右键菜单**，
+控制条退回固定锚点贴表格上沿（发现性入口），键盘路径不变。控制条与菜单**共用同一张动作表**。
+
+一个必须动手才发现的坑：ProseMirror 的 `contextmenu` handler **不动选区**，
+而增删行列命令作用在当前光标上。所以菜单弹出前必须先把光标搬进右键那一格；
+`posAtCoords` 可能落在边框/行间隙（没有行内内容），`TextSelection.create` 会抛错 →
+改用 `Selection.near`。
+
+### 本列对齐只有第一列有反应（2026-11-29 续八）
+
+`$anchor.index(tableDepth + 2)` 落在**段落**那一层，而段落是单元格里唯一的子节点，
+指数恒为 0。最坑的是 `resolveDepth` 取错层**不报错、不抛、不警告**，只是安静地返回 0。
+改成按**节点类型**找单元格，再按 `colspan` 累加列号。
+
+### 引用块外观（2026-11-29 续九 ~ 续十二）
+
+pandoc 把 `>` 映射到 `Block Text` 样式，出厂模板里只有一条缩进——在 Word 里就是一段缩进的
+普通文字。修法是把外观写进**段落样式**而不是给每个引用段落塞 `pPr`；两条导出路径
+（默认模板 / 风格档案）共用一份 `applyQuoteStyle`。
+
+中途换过一次取值的来源：从「照 Markdown 渲染器惯例自己挑」改成**照一份现成的发布参照件抄**
+（浅灰底 `F5F5F5` + 深灰左竖条 `7F7F7F` / 3 磅 + 不写灰字，因为灰底再压灰字对比度掉一档）。
+原来那版底纹 `F2F2F2` 与表格表头**完全同色**，引用紧挨表格时会被读成表格的延伸。
+
+两个共性坑：`patchStyle` 整段替换 `pPr`，没传的项等于删掉（丢了 `firstLine="0"` 会让引用
+跟着中文模板的首行缩进）；只认 `BlockText` 会漏掉脚注里的 `FootnoteBlockText`。
+
+**OOXML 的坑**：`pPr` / `CT_Style` 的子元素是**有序**的，顺序错了 Word 不报错、直接丢弃。
+所以有专门的按位置断言测试（只断言「包含这个标签」抓不到顺序错）。
+
+**验证口径**：不看 XML，用 **Word 自己**渲染一遍（COM 导「筛选过的 HTML」，再比 Word 写出来的
+CSS 与结构）。本机 PowerShell 禁 `.ps1`，用 `-EncodedCommand` 绕开执行策略。
+
+### 模板缓存：同一轮踩了三次（2026-11-29）
+
+模板按 `sha1(档案 + TEMPLATE_REV)` 缓存。改完 `applyProfile` 不 bump `TEMPLATE_REV`，
+旧缓存命中时它**根本不跑**，改了代码却看不到效果。已把「缓存键必须含 `TEMPLATE_REV`」
+写成回归测试。
+
+### 7 个脚本各写一套 argparse（2026-11-29 续十）
+
+三套写法各自错在不同地方，共同后果**不是报错，而是静默跑默认值**：
+`--reference ref.docx` 里 `ref.docx` 落成位置参数被丢掉，导出照样成功，只是用错了模板。
+新增 `scripts/lib/args.mjs` 登记表，**不猜**（靠「下一个 token 像不像路径」来猜会把源文件吃掉）。
+测试第二层专门测「注释与实现不许再漂移」——扫源码里读的每个 `opt` 键、以及用法注释里
+提到的每个 `--x`，都必须在登记表里。
+
+### 模板优先的取值链（2026-11-29 续十三 / 续十四）
+
+真实链条是 **设置（显式设过） > 模板档案 > 出厂默认**，逐字段判定。断点在「显式设过」：
+`getConfiguration().get(k, fallback)` 分不清「用户设成了 fallback」和「用户没设」——
+`page` 默认 `a4` 时只能无条件传 `--page=a4`，把档案里量好的页面设置整块盖掉。
+改用「空串 / 0 = 未设置」这一个哨兵值贯穿全部版式设置。
+（续十四里我先在文档写反过方向，用户反问后实测确认是用户对；这条教训是
+**只测「参数传下去了」证明不了优先级方向**。）
+
+同轮修掉 8 处静默降级（档案缺字段 → 解引用崩溃但上层只打印「退回默认模板」就继续；
+`--style` 指向不存在的档案 → 静默改用默认模板却报告「沿用风格档案」等）。
+
+### 表格没边框（2026-11-29 续十六）
+
+`CT_Style` 规定 `… → pPr → rPr → tblPr → tblStylePr`，而补 `<w:rPr>` 时一律追加到
+`</w:style>` 前，顺序成了 `… tblPr → tblStylePr → rPr`，Word 丢弃 `tblPr`，边框与单元格
+边距一起消失。**这个 bug 存在很久**，`--no-style` 路径看不出来，只有带风格档案时才暴露。
+改用 `ensureRPr()` 插到最靠前那个之前。
+
+### 自己抽的档案过不了自己的校验（2026-11-29 续十七）
+
+校验要求 `headings` 至少有 **1 级**，而抽取器只记录源文档**实际用过**的级别——中文长文档
+习惯上只有一个封面 H1，于是自己抽的档案过不了自己加的校验。改成「1–6 级至少有一级」。
+
+### 切文档慢：9.3MB 主 bundle（2026-11-29 续十九）
+
+`retainContextWhenHidden: false` 让切走的 webview 整个销毁重建。实测 90% 的时间花在**加载
+代码**而不是画文档：mermaid 5.07MB + 拼写词典 3.28MB。改成按需加载的 chunk
+（esbuild `splitting` + `await import()`），入口 **9.3MB → 1.0MB**，无图文档 ready
+**~930ms → ~300ms**。配套：入口脚本改 `type="module"`、`script-src` 额外放行 `cspSource`。
+
+**没做** `retainContextWhenHidden: true`（那时）：每个隐藏标签常驻 ~38MB 堆，开十个就是 380MB。
+
+### 图标 + publisher（2026-11-30 续二十 / 2026-12-02 续三十）
+
+扩展图标要求 PNG、正方形、256×256 以上，用无头 Chrome 把 SVG 渲染成 `icon/icon-256.png`。
+publisher 从 `local` → `charles-xu` → `CharXu`（vsce 拒绝带空格的标识符；扩展 ID 随之变化，
+装上旧 ID 的用户会被当成另一个扩展，需要卸载重装）。
+
+**`.vscodeignore` 的前导斜杠坑**：vsce 写 `/icon/icon.png` 不生效，必须写相对路径。
+
+### 源码模式对齐到阅读位置（2026-12-02 续二十二）
+
+富文本没有行号，序列化文本也不是用户的文件。能对上的只有**文档顺序**：把每个顶层块自己的
+文字拿去源码里找，命中就记行号；找不到的块在已命中的前后邻居之间插值，让一次失配只影响
+它自己。在仓库自己的两篇文档上量：精确命中 100% / 99.6%，门限 `exact ≥ 98%` 写进了测试。
+
+### 切文档不再重新载入 + 公式可编辑（2026-12-02 续二十三）
+
+慢的不是绘制，是每次重新编译代码（每个 webview 的 origin 都是新 UUID，V8 code cache
+永远不命中）。改为 `retainContextWhenHidden: true`，切回 0ms 重建；隐藏期间的外部改动靠
+`onDidChangeViewState` 比对 `lastSynced` 补一次同步。KaTeX 与 lowlight 也改成用到才 `import()`。
+
+### 删除图表 / 公式（2026-12-02 续二十四）
+
+mermaid 节点的 `content: 'text*'` 意味着点击会落进内部文本，删掉文字后节点还在、围栏与
+语言标记也还在。改法：单击 = 整块选中（`NodeSelection`），选中态加主题色描边让用户看得出
+「现在删是删整块」，右键菜单也给「删除图表 / 删除公式」。删除用 `deleteSelection()`
+而不是删文本。
+
+### Mermaid 放大查看（2026-12-02 续二十五 ~ 续二十七）
+
+`cursor: zoom-in` 从初始提交就在，但**从来没有实现过任何放大功能**——光标承诺了一个不存在
+的动作。补上全窗口查看层（滚轮缩放以指针为锚点、拖动平移、双击复位、`Esc` 关闭）。
+
+随后两轮修：**图比编辑器里还小** —— mermaid 的 SVG 是 `width="100%"` + 内联 `max-width`，
+查看层删掉内联样式后百分比退化成 0；改成由 viewBox + 编辑器实测宽度共同决定。
+**退出后位置漂移** —— 打开时改选区触发 `scrollIntoView`、关闭时 `focus()` 滚进视野、
+删除后 `view.focus()`，三处全修，实测 `scrollTop` 零位移。
+
+**注意**：用**合成事件**测拖动/双击会假阴性（`window` 上的监听收不到），必须用 CDP 真实输入。
+
+### 提交前清理（2026-12-02 续二十八）
+
+顺带修掉：`openSourceFor` 少 `await` 让「退回并排纯文本」的分支永远不可达；行内公式与块公式的
+`markdownTokenizer.start` 同为 `$`，块 tokenizer 抢走了行内公式的位置。删掉一批死代码
+（两处近 130 行的重复定义合并成 `createMathNode(variant)`）。`esbuild.mjs` 在非 watch 构建前
+清空 `dist`（chunk 名带 hash，重建只增不删）。
+
+### 安全审计（2026-12-02 续二十九）
+
+威胁模型：`.md` 可能来自别人（同事、Git、下载）。新增 `svgSanitize.ts`（移除
+`script/iframe/object/embed/foreignObject`、`on*` 属性、危险协议、含 `@import` 的 `<style>`，
+**解析失败一律返回空串**）与 `imageNames.ts`（去路径、强制图片扩展名白名单）；图片粘贴
+32MB 上限；链接只放行 http(s)/mailto/file；CSP 补齐 `object-src`/`frame-src`/`base-uri`/`form-action`。
+
+同轮修：查看层的删除按钮点不动——遮罩把「按在图上以外」当点背景关闭，`mousedown` 先把
+查看层（连同按钮）关掉。按钮区单独聚进 `.mle-diagram-chrome`。
+
+### Mermaid 图里没有文字（2026-12-02 续三十一）
+
+`svgSanitize` 移除 `<foreignObject>`，而 Mermaid **默认 `htmlLabels: true`**，把每个标签渲染成
+`foreignObject` 里的 HTML——于是净化器把**图里所有文字**删掉，只剩空框。
+**安全扫描看不到这个问题**，因为它检查的是「危险内容有没有被移除」，而不是「正常内容有没有
+被误删」。修法：显式关掉 `htmlLabels`（全局与 `flowchart` 两处都要写，后者优先级更高）。
+
+### 撤销跳回开头（2026-12-02 续三十二 / 续三十三）
+
+`prosemirror-history` 用 `Selection.near(doc.resolve(被删范围末端))` 决定撤销后的选区，
+整块删除时那个位置紧挨文档开头，undo 随后 `scrollIntoView()` 把视图拉到顶部。新增
+`undoAnchor.ts`：删除前记住光标位置，撤销时用它覆盖 history 的选择。
+**第二版仍跳** —— 因为 undo 已经调过 `scrollIntoView()`，还得**同时恢复 `.mle-host` 的
+`scrollTop`**。真机实测：删除前 4812 → 删除后 4812 → 撤销后 4812。
+
+### 工具栏 mousedown 焦点保护（2026-12-02 续三十四）
+
+按按钮会把焦点移出 contenteditable，而 ProseMirror 的选区是从 DOM 同步来的，期间是否发生过
+一次选区同步会决定命令作用在哪——正是「有时没反应」的典型来源。补上 `mousedown`
+`preventDefault`（表格控制条早就有，格式按钮一直漏了）。
+
+### 导出全居中 + 双击编辑失效（2026-12-02 续三十五）
+
+`extractProfile` 会把样本段落的 `align` 也取众数，封面/落款居中文字一旦占多数，`body.align`
+就成了 `center`，而 `applyProfile` 把它一次性 patch 进 `Normal`/`BodyText`/`FirstParagraph`，
+**整篇导出都居中**。抽取端默认不取 `align`（只有标题与表格显式开启），应用端直接丢弃
+`body.align`。
+
+mermaid 双击出不来源码编辑：上一轮为「点图不退出放大」加的处理调了 `event.preventDefault()`，
+**这会抑制浏览器合成 `dblclick`**。改成**延迟打开查看层**（300ms），`onDblClick` 里取消定时器。
+
+### 探针固化（2026-12-02 续三十六）
+
+一次性手写探针反复出错，而且错都记在案（heredoc 里现拼 JS 括号少一个；用正则断言 XML 把存在的
+`Heading1` 判成不存在并写进变更日志；合成事件测真机交互给假阴性）。
+新增 `scripts/probe/`（与不入库的 `scripts/tmp/` 分开），把「起浏览器 / 连 CDP / 解析 OOXML」
+固化在 `lib.mjs`。五条防错约定写在 `scripts/probe/README.md`。
+**验证探针真的能抓回归**：故意删掉 `onDblClick` 里的取消逻辑，探针立刻变红。
+
+### 手敲块公式（2026-12-04 续三十七）
+
+两条 `InputRule` 照抄上游，在手敲场景下都不可用：行内正则 `/\$(?!\$)([^$\n]+?)\$(?!\$)/g`
+敲 `$$a=b$$` 时在第四个 `$` 就命中（开头的 `$` 是 `$$` 的第二个字符，`(?!\$)` 看的是它后面
+不是前面），把输入吃掉了；块正则要求**五个** `$` 且锚在段落开头。改成扫描式判定前后是否
+还有 `$` 跳过，块接受 `$$…$$` 与 `$$`+回车两种手势。替换后要把光标放到公式后面，
+否则紧接着敲的字符会被当成「替换所选节点」。
+
+### 图标换新稿（2026-12-04 续三十八）
+
+`icon-256.png` 一度从仓库里被删掉（`package.json` 指向它，缺了图标就是空白），
+而且不能靠 `git checkout` 找回——仓库里那一版内容还是上一版图标。
+旧的出图脚本走 CDP `Page.captureScreenshot` 拿 base64，这次产出的 PNG **每一项结构检查都通过，
+但 `createImageBitmap` 报 `InvalidStateError`**。换成 `chrome --headless --screenshot=<file>`
+一步出图，并**真的解码一次**自检。
+
+### 变更日志瘦身（2026-12-04 续三十九）
+
+本文从 3500 行压到约 400 行：逐条只留「症状 → 根因 → 修法 → 教训」，删掉终端输出、
+XML 片段、逐文件改动表（这些看 git 历史）与重复的测试计数。同时清掉两处粘进来试编辑器
+用的临时内容（其中是两个与项目无关的流程图）、以及仓库里的内部业务痕迹。
+
+### 三处联动：大纲 / 编辑区 / 源码区（2026-12-04 续四十）
+
+**症状**：拖动编辑区滚到新章节，大纲的选中焦点不跟着更新。
+
+**根因**：三处里只有一条链路存在——编辑区滚动 → `source.scroll` → 源码区。大纲从头到尾
+没有被通知过：`TreeView.reveal` 在宿主里一次都没被调用；反过来滚源码区也不会动编辑区，
+宿主没有订阅 `onDidChangeTextEditorVisibleRanges`。三处各说各话。
+
+**修法**：把这条链路改成**一个输入、一次分发**。
+
+- 渲染层只报一件事：视口顶部对应的行号（`viewport.line`）。宿主再看谁在听——源码区滚过去、
+  大纲高亮过去——渲染层不必知道有几个跟随者。
+- 反向也是对称的：滚源码区 → `reveal.line` → 编辑区滚过去（**只滚不改光标**，否则
+  滚一下就等于改了一下），大纲同步更新。
+- 宿主增设 `viewport.watch`：源码区没开、大纲也收起时，渲染层一个消息都不发。
+  报告的粒度是「块」不是像素，所以同一个块内滚动天然静默。
+
+**踩到的四个坑**：
+
+1. **行号有两种口径。** 渲染区的块→行映射建在 `getMarkdown()` 上，而它**根本看不到
+   front matter**；源码区与大纲说的是文件行。差 N 行的表现是「大纲高亮上一章」，
+   且**只在有 front matter 的文档上出现**——规范文档几乎都有，所以这条错得又普遍又隐蔽。
+   定成一条规矩：**跨进程只说文件行**，渲染层在出口加上 front matter 偏移、入口减掉，
+   宿主一侧一次换算都不做。`linesAboveBody` 有测试钉住往返一致。
+2. **两个面板互相同步必然要过滤回声。** `revealRange` 会触发它自己的
+   `onDidChangeTextEditorVisibleRanges`，不认出来就是两个面板乒乓。记下「我刚请求的行」，
+   下一帧 ±1 行内的回调算自己的回声丢掉。
+3. **`TreeView.reveal` 需要对象同一性。** 它按元素引用走到根，所以 `getChildren` 必须
+   **缓存并复用** item 对象，还得实现 `getParent`。每次返回新对象的话，`reveal` 会
+   「成功但什么都没发生」。
+4. **`refresh()` 不能无条件发事件。** 大纲现在每帧都可能被刷新，无条件 fire 会让高亮
+   在滚动时闪；文档没变时刷新必须是静默 no-op。
+
+**Why:** 用户的原话是「其实有三处焦点需要同步，1. 大纲章节，2. 渲染编辑区，3. 源码区，
+任一个改变位置，其他需要对齐」。
+
+**How to apply:** 再加跟随者时，接到 `ViewportHooks.additionalFollower` 与
+`onViewportLine` 两个钩子里，不要在 provider 里直接引用树视图——树视图归 `index.ts`。
+行号一律按文件行收发。
+
+### 滚动时源码区一闪一闪、大纲不动（2026-12-07 续四十一）
+
+上一版（续四十）把三处联动做成「渲染层报视口行 → 宿主分发」，但真机一滚就暴露两个
+纯靠单元测试和宿主 smoke 看不出来的问题——两者的桩件都是**直接调 `postMessage`**，
+看不到「真滚一下会不会触发上报」。
+
+**症状一：源码区一闪一闪不跟进。** 滚动编辑区时每帧发一次 `revealRange`，而回声判定
+只比对**最新**那一次请求的行号。某一帧的回声对上的是上一帧请求的行，于是被判成
+「用户在滚源码区」，宿主反过来把编辑区推回去——两个面板互相推，看起来就是不停闪。
+修法：把「刚请求过的行」记成**一段区间**（`paneRequested {min,max,at}`），落在区间内
+且时间窗未过的回声一律认作自己的；同时同一行不重复 `revealRange`（没移动就没有重画
+的理由）。
+
+**症状二：大纲从头到尾不动。** 大綱高亮走的是 `viewport.line`，而这个行号取自
+`posAtCoords(hostRect.top + 1)`。`.mle-host` 有 `padding: 1.5rem 2rem 4rem`，**滚动到
+顶部时那一点落在内边距里**，`posAtCoords` 返回 null → 文档第一块从来没被上报过。
+往下滚之后又能报了，于是表现成「大纲一开始不动、后来才偶尔动」。修法：探针点取
+`max(hostRect.top + 1, contentRect.top + 1)`，落在内容里。
+
+**教训**：这类 bug 的共性是「桩件比真机少一层」——smoke 里 `postMessage` 被直接调，
+所以「上报会不会被触发」这一层根本没被测到。为此新增
+[`scripts/probe/viewport-sync.mjs`](scripts/probe/viewport-sync.mjs)：起真 Chrome 加载
+真产物、设真 `scrollTop`、看渲染层到底报了什么。它加上后立刻抓到了症状二。
+
+**How to apply:** 改视口/滚动相关的逻辑，跑 `npm run build && npm run probe:viewport`；
+只在宿主 smoke 里绿了不算数。
+
+### 源码区跟不上编辑区（2026-12-07 续四十二）
+
+大纲修好之后用户反馈：「大纲映射很流畅，但源码还是有点卡顿」。两个面板走的是同一条
+`viewport.line`，差别只在**宿主对它做了什么**——大纲只在**章节变化**时 `reveal`，
+而源码区被要求跟随**每一行**。
+
+根因两条，都在宿主侧：
+
+1. **每帧一次 `revealRange`。** 渲染层每个动画帧报一次，宿主就每个动画帧重画一次源码
+   面板（60 次/秒）。而 `revealRange` 带平滑滚动动画，动画途中又来一次新的会**重启
+   动画**，看起来就是抖。修法：加最小间隔 `PANE_REVEAL_MIN_INTERVAL_MS = 60`，首帧
+   立即生效（leading edge），期间的请求合并成一次并落到**最新**行（trailing）。被丢掉
+   的中间行没有代价——等面板画得出来时它们早就过时了。
+
+2. **回声判定按行号匹配，天生漏两种情形。** 上一版用「落在刚请求过的行区间内」判自己
+   的回声。但宿主自己移动面板时会产生的事件里，有两类行号根本对不上：
+   - 平滑滚动会连着发一串**中间态**事件，只有最后一个才等于请求的行；
+   - **文末**没法把目标行放到顶部（VS Code 不会滚过文档末尾），诚实回报的行号必然不同。
+   
+   这两类都被当成「用户在滚源码区」，宿主于是反推编辑区，两个面板互推。
+   
+   修法：不再猜行号，改成**「谁在驱动」**——我们自己移动面板时打一个时间戳
+   （每次 reveal 刷新，所以一个窗口覆盖整段滚动手势），窗口内面板报什么一律不闻。
+   用户真滚动是一串事件，丢开头一两个没有影响。
+
+**教训**：两个跟随者走同一条消息，但它们的**节流需求完全不同**——大纲按「章节」变化，
+源码区按「行」变化。把「谁来节流」这件事留在宿主侧、并让两个跟随者各自决定，比在渲染
+层统一限流更准。另外「按值匹配自己的回声」永远会漏掉「值被夹取」和「动画中间态」，
+判断**因果**（谁驱动的）比判断**结果**（行号是否相同）可靠。
+
+**How to apply:** 宿主 smoke 现在钉住三条：同帧重复请求合并成一次且落到最新行；
+我们驱动面板时它的可见范围事件不反推编辑区；时间窗过后用户滚动照常生效。
+
+### 公式编辑对齐 mermaid，面板里加删除（2026-12-07 续四十三）
+
+**用户诉求**：「数学公式修改的页面能否对齐 mermaid 修改」+「修改的面板里可以添加一个
+删除，mermaid 也是」+「这样数学公式里就不需要选中了」。
+
+原先两处手势不一致：mermaid 是**就地展开源码面板**（图在上、源码在下，工具条 + Esc +
+完成），公式是**浮动输入框**（贴着光标弹出，确定/取消）。同一类操作（双击改源码）两条
+不同的交互，用户每次都要重新认一遍。
+
+**改法**：抽出一个共享模块 `extensions/sourceEdit.ts`，把「谁在编辑、Esc 关谁、工具条
+长什么样」这三件两处都要有的事放在一份实现里。
+
+- **块公式**：双击 → 公式下方就地展开面板（`textarea` + 工具条 + Esc + 完成 + 删除公式），
+  与 mermaid 的源码区是同一套类名（`.is-editing/.is-preview`）与同一个 `.mle-source-bar`。
+  面板里输入时**实时重排预览**，收起时写回节点（一次 `setNodeMarkup`，所以撤销是一步，
+  不是每个字符一步）。
+- **行内公式**：仍然走浮动输入框。它在句子里，就地撑开面板会把用户正在读的那一行挤走；
+  浮动框同样带 完成 / 删除。
+- **删除**：两处面板都加了删除按钮（图表「删除图表」、公式「删除公式」），删除色用
+  error 色与「完成」分开。既然删除在手边，**单击选中整块**就没有意义了，一并去掉——
+  单击不再改选区，用户只是看一眼公式时不会闪一次选中框。
+
+**踩到的三个坑**：
+
+1. **Esc 在 textarea 里到不了 ProseMirror 插件。** mermaid 的焦点在 contenteditable
+   根上，插件收得到；公式的焦点在 `textarea`（面板的输入框）里，而输入框为了「别把
+   LaTeX 打进文档」对每个键都 `stopPropagation`，Esc 就被自己吞了——面板只剩按钮能关。
+   修法：在输入框自己的 keydown 里处理 Esc。
+2. **收起时先翻标志位会把改动丢掉。** `setMode(false)` 先把 `editing` 置 false 再调
+   `commit()`，而 `commit` 的守卫读的就是 `editing` —— 用户的编辑被静默丢弃。
+   修法：进入前先捕获 `wasEditing`。
+3. **登记表要按视图隔离。** 表是模块级的（键处理器必须如此），但一个 webview 里可以有
+   不止一个 EditorView（自检用的 scratch 编辑器）。不隔离时，另一个视图里残留的登记项
+   会被当成「用户正在看的那一个」，Esc 关错面板或干脆关不掉。修法：登记项记 `view`，
+   Escape 只在本视图内找。
+
+**新增探针** `scripts/probe/math-panel.mjs`（`npm run probe:math`）：jsdom 测不到布局与
+真实 Esc 冒泡，这条链的错误全部表现成「点了没反应」。探针起真 Chrome，双击展开、改
+LaTeX 看预览、Esc 收起重排、点删除看整块消失，并校验 mermaid 面板同样有删除按钮。
+它当场抓到了坑 1（Esc 点了没收起）。
+
+**How to apply:** 再加「双击改源码」的节点时，用 `sourceEdit.ts` 的 `buildSourceBar` +
+登记表，不要各写一套；焦点若落在自己的输入控件里，Esc 必须由该控件自己处理。
+
+### 源码区跟随精度：底本 + 块内插值（2026-12-07 续四十四）
+
+**用户诉求**：「源码与渲染区的滚动同步能更精确些嘛」。先量后改——新增
+`scripts/probe/scroll-precision.mjs`（`npm run probe:precision [文档]`），把精度拆成两个
+误差源分别量，结果和当初的假设**不一样**：
+
+**① 底本选错是主因，且随表格数量线性增长。** `sourceAnchors()` 在 `editor.getMarkdown()`
+（渲染器自己的序列化）上做块→行的文字匹配，却把结果当作**文件行**交给宿主。
+`sourceAnchor.ts` 的注释断言「与磁盘只差 front matter」——**这个断言是错的**：序列化器
+每张表格前后各多插一个空行（实测 ≈2 行/表），还会重排单元格宽度、重写链接、给 `~`
+加反斜杠。偏差异步于表格数，实测两篇：本仓 README（13 表）平均 |偏差| 13.3 行、最大 26；
+一篇表格密集的长文档（3936 行、99 表）109.7 行、最大 228——源码区被停到离读者五分之一
+篇文档的地方。
+
+**② 块内粒度是次因。** 报告粒度只到「块」，块内滚动静默：一个跨几十行的表格会让源码区
+整屏不动然后突然跳。按块高加权的平均落后量：README 4.7 行、那篇长文档 11.8 行。
+
+**修法两条**（都不改协议方向，只改精度）：
+
+- **底本换成文件自己的字节。** 宿主新增 `anchor.basis` 消息，把 `document.getText()` 推给
+  渲染层。**不能走 `sync`**：`sync` 会重建文档、销毁所有 NodeView，正是打字路径上最不能
+  做的事；`anchor.basis` 只换底本、不碰文档。发送时机三处——`updateViewportWatch` 打开
+  跟随（**先于** `viewport.watch`，否则首次上报用的是旧底本）、每次写盘被接受之后、以及
+  `init` 本身（它的 content 就是文件字节）。没人在跟随、或字节没变时不发（同一份字节
+  重复推是每个按键突发一整篇文档的代价）。代价实测：13 KB 文档 0.005 ms/条、373 KB 文档
+  0.25 ms/条（只算解码与失效缓存；随后那一帧的映射重算约 15 ms，但那本来就是编辑后必然
+  要付的一次）。
+- **块内按比例插值。** `topVisibleSourceLine` 用该块 DOM 高度的比例，映射到它源码跨度的
+  同一比例；反方向 `reveal.line` 用同一套比例（`sourceLineToSpot` 返回 fraction）。
+  两个方向必须同比例，否则互为镜像的两个操作会互相拉扯。「块跨 N 行、块内走 p」
+  → 行号 = 块首 + p × N，落在同一行则静默（不到半行不发消息），抖动仍然为零。
+
+**实测**（`npm run probe:precision`，改前 → 改后）：
+
+| 文档 | 底本偏差 | 块内往返残差 |
+|---|---|---|
+| README（13 表） | 13.26 → 0.38 行 | — → 0.17 行 |
+| 表格密集的长文档（3936 行 / 99 表） | 109.69 → 0.32 行 | — → 0.00 行 |
+| 合成文档（代码块+表格+列表） | 3.27 → 0.28 行 | — → 0.00 行 |
+
+**探针口径**（写下来，否则下次又会拿错东西当真值）：真值只能取「文字在文件里**唯一**
+命中的块」——那必然是单行块。块内已经插值，所以不能拿采样点直接比块首行；改成把块内
+采样点对 `fraction` 做**最小二乘**，**截距**才是块首行。块内插值本身没有独立真值
+（「代码块第三行该落在屏幕哪」是取舍不是事实），所以量可观测的两件事：长块内行号是否
+在推进、以及 `reveal.line N` 之后报回来的是不是 N。
+
+**教训**：`test/sourceAnchor.test.mjs` 一直是 100% 精确、从没红过，因为它拿**原始 body**
+当底本——那正是产品**没有**用的那个底本。测试与产品喂了不同的输入，映射算法本身没错，
+错的是坐标系。凡「富文本 → 源码位置」的映射，先问一句：**底本与目标是不是同一份字节**。
+
+**How to apply:** 改视口/滚动相关逻辑，跑 `npm run build && npm run probe:precision`；
+只在宿主 smoke 里绿了不算数（smoke 的 `postMessage` 是直接调用的，看不到真布局）。
+
+### 查找替换 + 源码面板的编辑功能（2026-12-08 续四十五 ~ 续四十八）
+
+用户一次报了三件事，加上两条界面要求。前两件是**真 bug**，第三件是缺失功能。
+
+**① 文档没有搜索和替换。** VS Code 的查找框只服务文本编辑器；自定义编辑器是 webview，
+`registerCustomEditorProvider` 的 options 里根本没有 `enableFindWidget`（1.90 的类型定义
+只有 `retainContextWhenHidden` / `supportsMultipleEditorsPerDocument`），没有开关可拨。
+所以面板自己画（`webview/searchPanel.ts`）：编辑区右上角、`Ctrl+F` / `Ctrl+H`、`3/17`
+计数、`Aa` / `W` / `.*` 三开关、替换可一次撤销。
+
+动手前先**实测了键能不能到达**（`scripts/probe/search-panel.mjs` 的前三条）：Ctrl+F /
+Ctrl+H **能**进渲染层的 keydown，不像 `Ctrl+.` 那样被工作台认领 —— 所以不需要走宿主
+keybinding 转发那条路。这一步省掉了一整套本来会白写的宿主侧代码。
+
+搜索不查 DOM，而是把文档拍平成「字符 → 文档位置」的索引（`webview/searchIndex.ts`）：
+查 DOM 会把 mermaid 预览里的 SVG 文字、`[toc]` 列表、表格控制条一起搜进来。跨块的命中
+（「文档」接「内容」被当成一个短语）直接丢掉 —— 替换它会把两段合成一段，那是用户没要求
+的结构性改动。
+
+**教训**：`\b` 是相对 `\w` = `[A-Za-z0-9_]` 定义的。`\b范围\b` 对中文**永远不匹配**
+（两个汉字之间没有词边界），所以「全词」开关对中文查询必须原样放行，否则它会把一篇好
+文档报成「无结果」。中文本来也没有空格分词。
+
+**② mermaid 编辑框里打一个字就跳到结尾。** 根因是渲染失败分支：图语法非法时
+`catch` 里调 `setMode(true)` 展开源码，而 `setMode(true)` 里有
+`setTextSelection(pos + nodeSize - 1)` —— 那是**源码末尾**。改源码的绝大多数中间状态都是
+语法非法的，于是「每敲一下光标就飞到结尾」。修法：只在**状态真的从预览变成编辑**时才搬
+光标（`wasEditing` 守卫）。
+
+**③ 编辑框里不能输入 Tab。** contenteditable 的默认 Tab 是「焦点移到下一个可聚焦元素」，
+在 mermaid 面板里那个元素就是「完成」按钮 —— 实测 `activeElement` 变成 `mle-source-done`、
+源码一个字没改。公式面板的 textarea 同样会把 Tab 送给下一个控件。修法：两个面板都认领
+Tab / Shift+Tab（`webview/sourceIndent.ts` 出算术，`sourcePanelKeys.ts` 接到编辑器上）。
+
+插入的是**空格，不是制表符**（用户后续要求：「mermaid 编辑时，缩进其实不是 tab 是空格，
+把 tab 默认替换成缩进的空格数，这样编辑时比较方便对齐，免得打多个空格」）。制表符会跳到
+下一个制表位，要把标签对齐到某个节点下面就得自己数格子；整数个空格才数得清。实测
+mermaid 12 两种都接受，所以这是纯粹的「文件里该长什么样」取舍 —— 而图自己的源码本来就是
+用空格写的。
+
+宽度只存**一处**（`sourceIndent.ts` 的 `indentWidthFor`，两个面板、Tab 的两个方向都问它）：
+一次 Tab+Shift+Tab 往返必须回到原处，那正是「两份手写实现分叉」的形状。反缩进优先吃掉
+**一个制表符**（无论宽度是几，一个制表符就是一个层级），旧文档里的 `\t` 缩进因此照样删得掉。
+（宽度一开始是个设置项 `mdLive.mermaid.indentSize`，下一节把它换成了「看这张图自己用什么」。）
+
+顺手修掉同一条路径上的另一个 bug：**源码中间按回车，源码一个字没变、图却报错了**。
+ProseMirror 的默认 Enter 会把当前文本块**切开**，mermaid 节点被切成两块、第二块掉到围栏
+外。`stopEvent` 挡不住它 —— Enter 的 target 是 contenteditable 根（`view.dom`），也就是
+`eventBelongsToView` 那个循环的终点。
+
+「把原生换行还给浏览器」**试过，更糟**：contenteditable 的原生 Enter 会切开文本节点并塞一个
+`<br>`，ProseMirror 的 DOM observer 再把那个形状读回成文档改动。实测（源码 22 字符、光标在
+行中）：文本变成 `flowchart LR\n flowchart LR\n \n A --> B` —— 整段被复制了一遍，`<br>` 变成了
+空行（子节点 `[14, BR, 23]`）。所以 Enter 由扩展自己处理，就是插一个 `\n` —— 源码里的换行
+本来也就是这个字符，节点内容是 `text*`，不涉及任何结构改动。
+
+**④ 大纲的两处界面要求。** 去掉每级一个 codicon（层级本来就由缩进与折叠箭头表达）；标题
+文字按 CommonMark 展开反斜杠转义显示 —— `## 1\. 范围` 在富文本视图里是「1. 范围」，大纲
+里却是「1\. 范围」，同一个标题在一个窗口里两种读法。`Heading.text` 仍是**原始源码行**，
+因为 `[toc]` 的锚点 slug 与导出时的「已带编号」判断认的都是文件里的字节；变的只是显示层。
+
+**教训**（这一条值得单独记）：`unescapeHeadingText` 只吃 ASCII 标点前的反斜杠。图省事写成
+`\\(.)` 会把 `C:\Users` 吃成 `C:Users` —— CommonMark 规定反斜杠只转义标点，路径里的反斜杠
+是字面字符。
+
+**探针**：新增 `scripts/probe/search-panel.mjs`（`npm run probe:search`），一次浏览器里
+跑完「面板开关 / 计数 / 高亮 / 跳命中 / Tab 与 Shift+Tab 往返 / 渲染失败不搬光标 /
+mermaid 吃空格也吃制表符」等十一组用例。**写这个探针时又踩了一次冷启动**：每个用例起一个
+浏览器时，8 秒窗口不够，两次运行给出了**互相矛盾**的结论；改成一篇文档里逐块验证才稳定。
+第二个浏览器里直接 `evaluate` 也拿到过 `undefined` —— 入口模块还没执行完，得先 `waitFor`
+编辑器挂载。
+
+**探针也会错**，这一轮错了两次，两次都伪装成产品 bug：给 `keyName()` 喂自制对象（于是每条
+都归一化成裸键、报「binding=(无)」）；以及用 `{ shift: true }` 当 CDP 的修饰键（那个 API
+只认位掩码 `8`，于是 Shift+Tab 实际发出去的是裸 Tab、又缩进了两格）。两次的读数都很像
+「功能坏了」，区别在于前者与产品无关、后者是探针自己按错了键。
+
+**How to apply:** 改面板相关逻辑，跑 `npm run build && npm run probe:search`；纯算术
+（`searchQuery` / `searchIndex` / `sourceIndent`）另有 `node --test` 覆盖，跑得快得多。
+
+### `isActive` 的对象形式在 TipTap 3 里是静默失效的（2026-12-09 续四十九）
+
+**用户诉求**：「Ctrl+- 降低标题级别没有生效」。
+
+根因不在那个命令，而在它**先问的那句话**。`headingLevel()` 用
+`editor.isActive({ heading: { level } })` 取当前级别，而 TipTap 3 的 `isActive`
+签名是 `(name, attributes)`，实现里第一行就是：
+
+```js
+if (!name) return isNodeActive(state, null, attributes) || isMarkActive(state, null, attributes);
+```
+
+单对象形式进去时 `name` 是 `null`，于是 `{ heading: { level: n } }` 被当成**属性包**，
+去匹配任意类型节点上名为 `heading` 的属性 —— 没有节点有这种属性，**恒为 false**。
+实测：同一个光标位置，单对象形式六种级别全
+`false`，两参形式恰好命中真实级别。
+
+失败形状值得记：命令**被调用、按键被消费、什么都没改**。`Ctrl+=` / `Ctrl+-` 两条
+都先问这句，于是两条一起变成空操作；同一句还让工具栏的 H1/H2/H3 按钮永远不亮。
+`dispatchShortcut` 里那个 `try/catch` 也帮了倒忙：它把抛异常变成「已消费」，所以
+任何在此路径上炸掉的东西看起来都只是「按了没反应」。
+
+修法：`isActive('heading', { level })`。查了一遍全仓，同一类写法只有这两处
+（`shortcuts.ts` 的 `headingLevel`、`main.ts` 的 `tbHeading`），已全部改成两参形式。
+
+**顺带抓到的第二个静默失效**：`Ctrl+]` / `Ctrl[` 的守卫写的是
+`editor.isActive('list')` —— schema 里**没有**名为 `list` 的节点（只有
+`bulletList` / `orderedList` / `taskList` 与 `listItem`）。`isActive` 对未知名字返回
+false 且不报错，所以两个缩进键同样是空操作；而 `sinkListItem`/`liftListItem` 本来
+就在问 `listItem`，只有守卫用错了名字。改成 `isActive('listItem')` 后两条都通。
+
+**教训**：`isActive` 的假阴性**不带任何错误**。凡是「按了没反应」的键，先量
+`isActive` 到底说了什么，再怀疑命令本身。另外：全选式测试测不出这个 bug —— 全选时
+选区覆盖整篇，守卫恒不成立，命令会走「不是标题 → 设成 H1」那条分支而"看起来成功"。
+所以回归测试必须把光标**放进标题里**（`test/shortcuts.typora.test.mjs` 新增的两条）。
+
+**How to apply:** 改这一类守卫，跑 `node --test test/shortcuts.typora.test.mjs`；
+新写 `isActive` 一律用两参形式 `isActive('name', { attrs })`，不要用单对象形式。
+
+### 缩进宽度自己看出来，设置项撤掉；Tab 在空行上不再空转（2026-12-09 续五十）
+
+用户先报一条真 bug，再提一个更好的做法，两条都落在这里。
+
+**① 新起一行按 Tab 没反应。** 上一节把 Tab 接上了，但 `indentLines` 刻意跳过**空行**
+（「空行不留行尾空白」）。而**回车新起的那一行正是空行** —— 于是最常按 Tab 的时刻恰好
+一次都不生效：源码一个字节没变，按键还被吃掉（所以连「Tab 跳走了」这个线索都没有，看
+起来就是「按了没反应」）。原注释里的理由是「不留行尾空白」，但它其实只对**多行选区**成
+立：光标落在一行上时，用户正要在这行打字，缩进不是残留而是本意。判据因此是
+`from === to`（光标 vs 有选区），不是「行是否为空」。
+
+（这一条后来被 ③ 取代了大半：回车自己就把缩进带过来了，所以「回车再 Tab」不再是必经
+路径。空行上的 Tab 仍然要修 —— 手动清空一行、或想把继承来的缩进再加一层时都会用到。）
+
+**② 宽度不再是个设置，改成看这张图自己用什么。** 用户的原话：「mermaid 里面第一行其实是
+这个图的类型，一般是顶格，第二行自动缩进，所以其实可以看出来当前 mermaid 的缩进多少空格…
+如果不能识别的情况下，默认 2 个空格，这样少敲空格次数。这样是不是比刚才的固定默认值更好。」
+是更好，所以 `mdLive.mermaid.indentSize`、`configureIndentSize` 与渲染层选项里的
+`mermaidIndentSize` 全部删掉（`sourceIndent.ts` 的模块状态也随之消失）—— 一个能盖住文件
+实际写法的设置项，除了「设置说 2、行为是 4」这类对不上之外什么也没换来。
+
+读法就是用户说的：**最小的正缩进**是一个层级（更深的行是同一个单位重复）。三条不算证据：
+**制表符**（宽度属于编辑器不属于文件）、**只有空白的行**、**超过 8 格的缩进**（更像手工
+对齐的续行）。
+
+**正在编辑的那些行也不算证据** —— 这一条不是洁癖，是往返无损的前提。若把光标所在行也当
+依据，Tab 会把自己上一笔读回来：`flowchart LR` / `  A --> B` 连按 Tab 会走 2 → 4 → 8，
+而一次 Tab+Shift+Tab 不再回到 2 而是删掉 4（实测）。排除之后答案只由「这次不会碰到的行」
+决定，改前改后同一个数，往返才成立。代价是一张**只有一行缩进**的图读不出宽度、退回默认
+2 —— 这恰好就是用户要的那条「不能识别就默认 2」。
+
+**③ 回车换行继承上一行的缩进。** 用户接着提：「其实可以再智能点，回车换行时，继承上一行
+的缩进」。复制的必须是**这一行自己的前导空白**，不是「一个层级」：上一行可能本来就在两层
+里（`subgraph` / `loop` 体内），加一层会得到比上一行浅的新行 —— 而用户要的是「接着上一行
+写」。同理，一个用制表符缩进的旧文件，新行也跟着用制表符。光标在行中间时也复制整行缩进
+（不按列切）：否则 Enter 的行为会随「你在这行哪个位置按的」变脸。
+
+两个面板共用这一个键。mermaid 那边本来就得自己插换行（PM 的默认 Enter 会切开文本块），
+公式的 `textarea` 本来可以用原生 Enter —— 但它**没有缩进**，而且原生 Enter 看不见「这一行
+用几格」这件事。所以两边都走 `newlineIndentAt` + `insertTextAt`：同一个手势在两处给同一个
+结果，而公式那边走 `applyPatchToField`（`execCommand`），Ctrl+Z 仍然撤得掉。
+
+**④ 中文输入法确认候选词的 Enter 不能被当成换行。** 顺手查出来的：面板认领 Enter 之后，
+在源码里用拼音打字、按 Enter 选词，会**一边确认候选、一边插进一个换行**（Esc 那一条更糟，
+它还会把面板关掉）。判据是 `event.isComposing`。
+
+**这里有个坑，量出来了才敢写**：光看 `event.isComposing` 不够。ProseMirror 自己是用
+`view.composing`（由 `compositionstart` 置位）来挡住组字期间的按键的，两个信号可以只来一个。
+实测（`scripts/tmp` 里的一次性探针）：只给事件加 `isComposing`、不派发 `compositionstart`，
+本扩展确实放行了，**但 PM 的默认 Enter 照样把文本块切开**（源码变成 `flowchart LR\n\n  A --> B`）
+—— 「我不管了」并不等于「什么都没发生」。补上 `view.composing` 之后两个处理器都不动，源码
+字节不变。所以 mermaid 那边两个信号都读；公式是真正的 `textarea`，浏览器自己会在事件上带
+`isComposing`，一个就够。
+
+**这一轮暴露的一件事**：`Shift+Tab` 那条测试立刻就红了 —— 第一版 `indentWidthFor` 只收
+文本、不收选区，识别逻辑与往返无损是同一件事的两面。所以测试里那几条「宽度取自别的行」
+不是补充说明，而是这个函数的**规格**：它必须知道自己在改哪几行。
+
+**How to apply:** 改缩进算术跑 `node --test test/sourceIndent.test.mjs
+test/sourcePanelKeys.test.mjs test/math.test.mjs`；改面板按键与真实按键路径跑
+`npm run build && npm run probe:search`。再加同类源码面板时复用 `indentWidthFor` 与
+`newlineIndentAt`，不要在面板里另写一套缩进识别。
+
+### 导出偶发「没能量到 SVG 尺寸」：导航与读取的竞态（2026-12-09 续五十一）
+
+**用户报**：「导出 docx 失败，提示不让缺图文档溜出去」。那条提示来自
+`md2docx.mjs:179`（mermaid 渲染失败就中止），所以问题在 `render-mermaid.mjs`。
+
+复现：拿用户那份 23 张图的文档连跑，**约每 10 次有 1 次**整篇导出中止，报
+「没能量到 SVG 尺寸（mermaid 语法或渲染失败）」—— 而那张图单独渲染得好好的。
+挂上探针抓到真凶：**`navigateTo` 在 `Page.navigate` 之后立刻读 `#probe`，而那一下
+`Page.navigate` 只保证「开始导航」，不保证「新文档已解析」**。
+
+两种落空都会发生：读到**上一页**（`#probe` 里还是上一张图的结果），或读到**尚未解析**
+的文档（`document.getElementById('probe')` 是 null）。后者尤其阴：CDP 把**抛出的异常**
+放在 `exceptionDetails` 里、而不是协议错误，所以 promise 照常 resolve，`r.result.value`
+是 `undefined`；老代码的 `r.result.value || ''` 把它变成 `''`，`'' !== 'PENDING'` 于是
+**第 0 次循环就当作结果返回**，调用方拿空字符串去 match `SIZE:`，报了一个从没等过的
+「渲染失败」。实测读数：`exit at i=0 reads={"exc":true} text=""`。
+
+修法：给每一页一个 **token**，写进 probe 时带上；只认带**本次** token 的读数。旧页
+（token 不匹配）与未解析页（抛异常）都会让循环继续等，而不是被当成答案。顺带两处：
+探针读取加 `?.` 与 `exceptionDetails` 守卫；**截图前那一遍导航的结果不再丢弃** ——
+截图取的是「当下加载着的那一页」，若那一刻上一页还在，就会把 A 图的像素配到 B 图的围栏上
+（静默串图，比报错难查得多），所以现在它也必须等到自己的 token，没就绪就跳过。
+
+**验证**：改前 19 次里 3 次假失败 → 改后 10 次全过；**产出与改前的正常轮次逐字节相同**
+（23/23 sha256 相等）—— 改的是「等」，不是像素。端到端 `md2docx` 一次通过，报告
+`blocks/rendered/images = 23/23/23，failed=[]`，`opcx.media=23`。
+
+**教训**：CDP 的 `Runtime.evaluate` 抛异常**不是** reject。任何
+`(await send(...)).result.value` 都必须先问 `exceptionDetails`，否则「脚本没跑成」会被
+读成「脚本返回了 undefined/空」—— 与这一仓库其他静默失败同型。
+
+**How to apply:** 改这条管线跑真文档，一次不够（1/10 的概率，单次绿说明不了什么）；
+一次性探针别留在 `scripts/`（这次用完已删）。
+
+### 死码清理与四处重复合并（2026-12-10 续五十二）
+
+用户问「能不能重构减 1/5」。先量再答：**src + docx 管线共 19,403 行，其中代码 12,560、
+注释 5,403（28%）**。要减 1/5 就得删掉全部注释的 58% —— 而注释是这个仓库的承重墙，
+CHANGELOG 顶上那句「只保留为什么这么做和结论，逐条实现细节看代码注释」就是靠它成立的。
+所以按「安全可减」做，不做行数表演。
+
+两次独立测量都指向「没有大块重复」：全仓**逐字出现在两个以上文件的 45 字符以上代码行
+只有 32 行**；另跑一遍独立审计的结论是「realistic net savings 约 70–90 行，不到 1%」。
+最终落地六条：
+
+**① 五个死函数**（全仓零引用，逐个 grep 过 src / test / scripts）：`isTocText`（与
+`markdownTokenizer` 里那条正则重复，而那条才是真正生效的）、`hasFrontMatter`
+（`splitFrontMatter` 已够用）、`mathEscapePlugin`（`sourceEditEscapePlugin` 的三行别名，
+节点本就直接注册后者）、`outlineDepth`（树视图改层级后没人再调），以及 `outline.ts` 里
+那一行 re-export。`deactivate` 保留：那是 VS Code 的模块契约，删掉是错的。
+
+**② provider 三个自检方法合成一个 `runSelfTest<T>`**：三份 11 行骨架逐字相同（连
+`no ready Markdown Live view for this document` 这条错误文案都一样），只剩 prefix /
+消息构造 / waiters / 读哪个字段 / 超时不同 —— 这些正好是参数。泛型让 `resolve` 不必再
+`as never`。
+
+**③ main.ts 三处离屏 scratch editor 合成 `scratchEditor(withHost)`**：五行样板逐字复制
+三份；`withHost=false` 给按键自检（它只派发 keydown，不需要宿主桥）。
+
+**④ 活动标签页取 URI 合成 `activeTabUri()`**：`index.ts` 里 `diagnostics` 与
+`quickFixSpelling` 两处逐字相同，加上 `activeMarkdownDocument` 共三份。
+
+**⑤ provider 两条拒绝分支合成 `refuseInTextEditor(panel, uri, message)`**：两条的
+「警告 + 在文本编辑器中打开」五行块逐字相同，只有文案不同。
+
+**⑥ `EXT_BY_MIME` 收进 `shared/protocol.ts`**：`extension/imageNames.ts` 与
+`webview/main.ts` 各存一份逐字相同的表，而这张表决定「磁盘上那个文件的扩展名」——
+两边不一致就是「扩展名与字节不符」的文件。放 `shared` 是因为 `imageNames.ts` import 了
+Node 的 `path`，webview 包不能沾它。
+
+验证：typecheck 干净；**541 个测试 + 宿主 smoke 全绿**；改动规模 `+160 -153`，
+**代码行净减 24**。
+
+**为什么行数只降这么点**：这不是失败，是仓库本来就干净。`createId` / `sameText` /
+`splitFrontMatter` / `sourceEdit` / `sourceIndent` / `TABLE_ACTIONS` / `docKey` 这些单一
+真相源早就在了 —— 换句话说，**没有 1/5 的空间，而这个结论本身比省下的 24 行更值钱**：
+它说明该做的是别把注释当负债。
+
+**How to apply:** 再问「能不能减一半代码」时，先数一遍「45 字符以上、跨文件逐字重复」
+的代码行 —— 比读代码快得多，也直接给出上界。
+
+### main.ts 拆出自检：200 行诊断代码移出产品入口（2026-12-10 续五十三）
+
+上一节的评估结论是「`main.ts` 是唯一真正需要动的结构问题」。动的是**最有理由动的部分**：
+三个自检（typing / keys / mermaid）共 200 行，产品路径一次都不调用它们 —— 只有
+`npm run test:integration` 经宿主命令会走到。
+
+拆成 `webview/selfTests.ts`，三件事：
+
+**① 依赖注入，不反向 import。** `selfTests.ts` 需要 `createEditor`、当前 `options` 和
+`hostBridge`。直接 `import` `main.ts` 会让产品入口变成被依赖方（还会形成循环），所以改成
+入口传一个 `SelfTestDeps`：`{ post, options, host }`。这样 `main.ts` 一个符号都不用导出。
+
+**② 懒加载。** 消息分支改成 `import('./selfTests').then(...)`。实测产物里它变成独立的
+`chunk-selfTests-*.js`，**入口从 645 KB 降到 52 KB + 一个静态 chunk（合计 642 KB，与拆之前
+基本持平）** —— 收益不是首屏变小，而是「诊断代码不进入口模块的解析与执行路径」，而且普通
+用户永远不会下载它。这和仓库里 mermaid / katex / lowlight / 词典的懒加载是同一条理由。
+
+**③ 一个既有的小毛病顺手修掉。** `main.ts` 里有一段孤立注释：`Typing self-test.` 的 JSDoc
+后面紧贴着 `scratchEditor` 的 JSDoc，两个 `/** */` 连在一起、前一个什么都不说明。拆出去时
+它自然消失了。
+
+验证：`npm run typecheck` 干净；**541 个测试 + 宿主 smoke 全绿**；`npm run probe:search`
+（真 Chrome、真按键）全部满足 —— 这一条尤其要跑，因为自检的懒加载改的正是消息分支。
+
+`main.ts` 从 2,070 行降到 1,879 行。
+
+**How to apply:** 继续拆 `main.ts` 时沿用这个形状 —— **先找「产品不调、只有测试调」的
+那块移走**（收益确定、风险最低），再考虑按消息域拆 `hostMessages.ts`。不要为了行数把
+`main.ts` 里真正共享的模块级状态（`options` / `editor` / `sync` / `hostBridge`）也往后搬：
+那些搬出去就得造一个全局上下文对象，耦合反而更重。
+
+### 图片管线拆出 main.ts（2026-12-10 续五十四）
+
+上一节说「继续拆要按耦合从低到高」：这一节拆的是**唯一还够资格的那块**。
+
+`main.ts` 里图片粘贴/拖拽那一整套（`pendingImages` / `fileToBase64` / `insertImageFile` /
+`dropPosition` / paste 与 drop 两个监听 / `handleImageSaved`）共 90 行，移进
+`webview/imagePipeline.ts`。和自检那次同一个形状：**依赖注入，不反向 import** ——
+`createImagePipeline({ editor, post, outOfSync })`，`main.ts` 照样一个符号都不用导出。
+唯一的状态 `pendingImages` 本来就是它私有的，搬走不需要造任何共享上下文。
+
+**为什么不拆消息 switch（上一节问的那个）**：它 99 行里 87 行是代码，但里面有 **6 处写**
+模块级状态（`options` / `documentVersion` / `viewportWatch` / `lastPostedLine`），而这些状态
+**被 `main.ts` 里 30 多个函数读**。拆出去要么加一层 setter 间接，要么造一个 `HostContext`
+全局对象 —— 后者正是这一轮一直在避免的东西。**少 87 行、多一个跨文件共享对象，是变重不是
+变轻**，所以不做。
+
+**还剩什么**：`createMathNode`（371 行）与 mermaid 的 `addNodeView`（322 行）都是闭包工厂，
+读起来要一路展开；两者共享的只有 `sourceEdit.ts` 那套登记表（已经在共用）。它们**不是重复**，
+是各自的内聚逻辑，硬拆只会把闭包捕获的变量变成参数列表。判断是**不动**。
+
+`main.ts` 从 1,879 行降到 1,815 行；累计三笔（1a6dcec / 85b7a2e / 本节）从 2,070 降到 1,815。
+
+验证：typecheck 干净；**541 个测试 + 宿主 smoke 全绿**；`npm run probe:search` 全部满足。

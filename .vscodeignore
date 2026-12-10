@@ -1,0 +1,42 @@
+src/**
+test/**
+scripts/**
+node_modules/**
+tsconfig.json
+esbuild.mjs
+.gitignore
+.vscode/**
+**/*.map
+dist/sync.js
+dist/test/**
+dist/probe*
+*.vsix
+build/**
+
+# 调试/测试残留，绝不该进发布包（t.log 曾被打进 0.3.1）
+*.log
+*.tmp
+*.plain.tmp
+.DS_Store
+**/.mdlive/**
+# 一次性审计/探针脚本（audit3.cjs 曾进包）。临时脚本请写到 scripts/ 下，那里已整体忽略。
+/*.cjs
+/*.ps1
+# 项目根的一次性调试产物（imgpara-probe.*、assets-probe.* 等），曾混进 vsix。
+/*.docx
+/*-probe.*
+/*probe.*
+# 拼写词表是构建原料：scripts/build-spell.mjs 从 en-words.txt 生成 words.min.json，
+# 并被 esbuild 内联进 dist/webview.js（运行时唯一的副本）。两个源文件都不进 vsix，
+# 否则词典会重复分发两份（bundle 内一份 + resources/ 文件一份，约 2.8MB）。
+resources/spell/en-words.txt
+resources/spell/words.min.json
+# 图片落盘的默认目录（mdLive.imageFolder）。早期探针曾在这里留下两张截图，
+# 已随仓库清理删除；这条规则留着，免得将来调试时又往里丢东西进包。
+assets/**
+
+# 图标源件：icon.png 是 1914×2410 的原图（1.8MB），vsix 只用 package.json 引用的
+# icon/icon-256.png；icon.svg 留作矢量源。两个源件不进包，免得白白多塞 ~1.8MB。
+# 注意：vsce 4.1.1 的忽略规则写成 `/icon/...`（前导斜杠）不生效，必须写相对路径。
+icon/icon.png
+icon/icon.svg

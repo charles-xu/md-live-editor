@@ -1,0 +1,432 @@
+{
+  "name": "md-live-editor",
+  "displayName": "Markdown Live Editor",
+  "description": "WYSIWYG Markdown editing in VS Code, without rewriting the parts of your file you did not touch.",
+  "version": "0.9.5",
+  "private": true,
+  "license": "MIT",
+  "icon": "icon/icon-256.png",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Formatters",
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "customEditors": [
+      {
+        "viewType": "mdLive.editor",
+        "displayName": "Markdown Live Editor",
+        "selector": [
+          {
+            "filenamePattern": "*.md",
+            "scheme": "file"
+          },
+          {
+            "filenamePattern": "*.markdown",
+            "scheme": "file"
+          },
+          {
+            "filenamePattern": "*.mdtxt",
+            "scheme": "file"
+          },
+          {
+            "filenamePattern": "*.mdown",
+            "scheme": "file"
+          },
+          {
+            "filenamePattern": "*.mkd",
+            "scheme": "file"
+          },
+          {
+            "filenamePattern": "*.mdx",
+            "scheme": "file"
+          },
+          {
+            "filenamePattern": "*.rmd",
+            "scheme": "file"
+          },
+          {
+            "filenamePattern": "*",
+            "scheme": "file"
+          },
+          {
+            "filenamePattern": "*.md",
+            "scheme": "untitled"
+          },
+          {
+            "filenamePattern": "*",
+            "scheme": "untitled"
+          }
+        ],
+        "priority": "option"
+      }
+    ],
+    "commands": [
+      {
+        "command": "mdLive.openWith",
+        "title": "Markdown Live: Open With Live Editor"
+      },
+      {
+        "command": "mdLive.openSource",
+        "title": "Markdown Live: Open Raw Source Beside"
+      },
+      {
+        "command": "mdLive.diagnostics",
+        "title": "Markdown Live: Show Diagnostics"
+      },
+      {
+        "command": "mdLive.revealHeading",
+        "title": "Markdown Live: Reveal Heading"
+      },
+      {
+        "command": "mdLive.docx.export",
+        "title": "Markdown Live: 导出为 Word…（选模板与设置）"
+      },
+      {
+        "command": "mdLive.docx.createTemplate",
+        "title": "Markdown Live: 新建 Word 模板（从 .docx 抽取）"
+      },
+      {
+        "command": "mdLive.docx.manageTemplates",
+        "title": "Markdown Live: Word 模板库（设为默认 / 删除）"
+      },
+      {
+        "command": "mdLive.docx.exportAgain",
+        "title": "Markdown Live: 再导出 Word（用上次的设置，不再询问）"
+      },
+      {
+        "command": "mdLive.quickFixSpelling",
+        "title": "Markdown Live: 拼写快捷修复（Alt+.）"
+      }
+    ],
+    "configuration": {
+      "title": "Markdown Live Editor",
+      "properties": {
+        "mdLive.docx.skillPath": {
+          "type": "string",
+          "default": "",
+          "description": "自定义 docx 管线目录（可选，留空则用扩展自带的 resources/docx-pipeline）。指向自定义目录时优先生效。DOCX 导出复用管线的脚本，不重写 OOXML。"
+        },
+        "mdLive.docx.templateFolder": {
+          "type": "string",
+          "default": ".mdlive/templates",
+          "description": "模板库目录。相对路径以工作区根为基准。模板 = <名称>.style.json + 可选 <名称>.page/ sidecar（后者承载页眉/页脚/背景水印）。"
+        },
+        "mdLive.docx.defaultTemplate": {
+          "type": "string",
+          "default": "",
+          "description": "默认模板名称；导出时仍可在选择器里改。"
+        },
+        "mdLive.docx.toc": {
+          "type": "boolean",
+          "default": false,
+          "description": "生成 Word 目录域。默认关：Word 有导航窗格，与 Markdown 里一样不需要文内目录。"
+        },
+        "mdLive.docx.tocDepth": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 6,
+          "markdownDescription": "目录域包含的标题层级（1–6）。**`0`（默认）= 不设过，用模板档案里的 `toc.depth`**；只有你显式填了才覆盖模板。\n\n这与 `page` / `margins` / 字体字号同一条口径：默认值不得冒充用户意图。"
+        },
+        "mdLive.docx.numbering": {
+          "type": "string",
+          "enum": [
+            "ask",
+            "auto",
+            "off"
+          ],
+          "default": "ask",
+          "description": "导出 Word 时是否添加章节号（1 / 1.1 / 1.1.1）。ask=每次导出前问；auto=总是添加；off=从不。编号只写进导出的临时副本，不改你的 .md。已带编号的标题不会被重复加号。"
+        },
+        "mdLive.docx.page": {
+          "type": "string",
+          "enum": [
+            "",
+            "a4",
+            "letter"
+          ],
+          "default": "",
+          "markdownDescription": "页面尺寸。**留空（默认）= 让模板决定**；只有显式选了才覆盖模板。\n\n为什么不默认 `a4`：那样就无法区分「用户选了 a4」与「没人设过」，导出时只能无条件传 `--page=a4`，会把风格档案模板里量好的页面设置整块抹掉——字号字体样式都照模板走、唯独页面被换成 A4。\n\n也影响不选模板的导出：那种情况下留空等于 A4。"
+        },
+        "mdLive.docx.margins": {
+          "type": "string",
+          "enum": [
+            "",
+            "normal",
+            "narrow"
+          ],
+          "default": "",
+          "markdownDescription": "页边距。**留空（默认）= 沿用模板**；`normal` / `narrow` 会覆盖模板。\n\n注：曾经列过 `wide`，但它从未被实现——选它和选 `normal` 效果一样。已移除，免得看起来有这个选项。"
+        },
+        "mdLive.docx.bodyFontEastAsia": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "**正文中文字体**。留空（默认）= 用模板档案里的字体；填了就**覆盖**它。\n\n为什么是「覆盖」而不是「档案没写才用」：档案里的字体字段永远有值（抽取时就兜底了），所以设置要想生效只能越过档案。这是与「模板优先」并列的唯一例外，见使用手册 §5.2。\n\n例：`仿宋`、`微软雅黑`、`宋体`。"
+        },
+        "mdLive.docx.bodyFontLatin": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "**正文西文字体**（英文与数字）。留空 = 用模板的；填了覆盖。\n\n例：`Calibri`、`Times New Roman`、`Consolas`。中文用 `mdLive.docx.bodyFontEastAsia` —— OOXML 里两者是分开生效的。"
+        },
+        "mdLive.docx.headingFontEastAsia": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "**标题中文字体**。留空 = 用模板的；填了覆盖一至九级标题。\n\n例：`黑体`、`楷体`、`微软雅黑`。"
+        },
+        "mdLive.docx.bodySizeHalfPt": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 200,
+          "markdownDescription": "**正文字号**，单位半磅：`21` = 五号（10.5pt）、`24` = 小四（12pt）、`32` = 三号（16pt）。`0`（默认）= 用模板档案里的字号。\n\n留空/为 0 时不覆盖；填了就覆盖正文族（正文、列表、表格、代码块、引用）。标题字号仍由模板决定。"
+        },
+        "mdLive.imageFolder": {
+          "type": "string",
+          "default": "assets",
+          "description": "Image save folder, relative to the Markdown file. Use ${projectRoot}/assets to anchor at the workspace root."
+        },
+        "mdLive.blankLines": {
+          "type": "string",
+          "enum": [
+            "preserve",
+            "normalize"
+          ],
+          "default": "preserve",
+          "description": "preserve = never rewrite blank-line layout you did not edit; normalize = collapse to one blank line between blocks on save."
+        },
+        "mdLive.mermaid.theme": {
+          "type": "string",
+          "default": "redux-color",
+          "description": "Mermaid initialize theme. Baseline validated on this machine: redux-color + look:neo."
+        },
+        "mdLive.mermaid.look": {
+          "type": "string",
+          "enum": [
+            "classic",
+            "neo",
+            "neobrutalism",
+            "redux"
+          ],
+          "default": "neo"
+        },
+        "mdLive.minimalEditThreshold": {
+          "type": "number",
+          "default": 32768,
+          "description": "Documents at or above this many characters are written back as one minimal range instead of a whole-document replace."
+        },
+        "mdLive.typoraShortcuts": {
+          "type": "boolean",
+          "default": true,
+          "description": "按 Typora 的键位重映射快捷键（Ctrl+1~6 标题、Ctrl+Shift+Q 引用等）。关掉则回到 TipTap 默认与 VS Code 键位。"
+        },
+        "mdLive.fontFamily": {
+          "type": "string",
+          "default": "",
+          "description": "编辑区字体族。留空 = 跟随 VS Code 的 editor.fontFamily；设置如 'Sarasa Mono SC, Consolas, monospace' 可覆盖。"
+        },
+        "mdLive.fontSize": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 48,
+          "description": "编辑区字号（px）。0 = 跟随 VS Code 的 editor.fontSize。"
+        },
+        "mdLive.lineHeight": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 3,
+          "description": "编辑区行距倍数（如 1.8）。0 = 用默认 1.7。"
+        },
+        "mdLive.paragraphSpacing": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 3,
+          "description": "段落之间的悬空距离（em）。0 = 用默认 0.7（与 Typora 观感接近）。"
+        },
+        "mdLive.spell.words": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "**自定义词表**：这些词永远不标拼写错误。用于项目术语、产品名、内部缩写（如 `kubectl`、`PostgreSQL`、`OAuth`）。\n\n写进这里等价于把它们加进词典——右键「忽略」只影响当前文件，这里影响所有文件。"
+        },
+        "mdLive.spell.flag": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "**强制标记**：即使词典认识这些词也标红。用于「对内文档不该出现」的说法（如内部代号 `foobar`、不该外传的产品名）。\n\n优先于自定义词表与内置词典。"
+        },
+        "mdLive.markdownLanguages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "markdown"
+          ],
+          "description": "允许用富文本编辑器打开的语言 ID。默认只接受 markdown：这样即使「Open With…」里出现了本扩展，打开 .py 之类也会被明确拒绝而不是半工作。"
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "mdLive",
+          "title": "Markdown Live",
+          "icon": "$(list-tree)"
+        }
+      ]
+    },
+    "views": {
+      "mdLive": [
+        {
+          "id": "mdLive.outline",
+          "name": "大纲",
+          "contextualTitle": "Markdown 大纲",
+          "visibility": "visible"
+        }
+      ]
+    },
+    "menus": {
+      "editor/title/context": [
+        {
+          "command": "mdLive.docx.export",
+          "group": "1_mdlive@1",
+          "when": "resourceExtname == .md || resourceExtname == .mdtxt || resourceLangId == markdown"
+        },
+        {
+          "command": "mdLive.docx.exportAgain",
+          "group": "1_mdlive@2",
+          "when": "resourceExtname == .md || resourceExtname == .mdtxt || resourceLangId == markdown"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "mdLive.docx.createTemplate",
+          "group": "navigation@2",
+          "when": "resourceExtname == .docx"
+        },
+        {
+          "command": "mdLive.docx.export",
+          "group": "navigation@3",
+          "when": "resourceExtname == .md || resourceExtname == .mdtxt || resourceLangId == markdown"
+        },
+        {
+          "command": "mdLive.docx.exportAgain",
+          "group": "navigation@4",
+          "when": "resourceLangId == markdown"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "mdLive.docx.export",
+          "group": "navigation@10",
+          "when": "resourceExtname == .md || resourceExtname == .mdtxt || resourceLangId == markdown"
+        },
+        {
+          "command": "mdLive.docx.exportAgain",
+          "group": "navigation@11",
+          "when": "resourceLangId == markdown"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "mdLive.quickFixSpelling",
+        "key": "alt+.",
+        "when": "activeCustomEditorId == 'mdLive.editor'"
+      },
+      {
+        "command": "mdLive.quickFixSpelling",
+        "key": "ctrl+.",
+        "when": "activeCustomEditorId == 'mdLive.editor'"
+      }
+    ]
+  },
+  "scripts": {
+    "build": "node scripts/build-spell.mjs && node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "probe:align": "node scripts/probe/docx-align.mjs",
+    "probe:gestures": "node scripts/probe/mermaid-gestures.mjs",
+    "probe:viewport": "node scripts/probe/viewport-sync.mjs",
+    "probe:precision": "node scripts/probe/scroll-precision.mjs",
+    "probe:math": "node scripts/probe/math-panel.mjs",
+    "probe:search": "node scripts/probe/search-panel.mjs",
+    "test": "node --test \"test/*.test.mjs\" && node scripts/smoke-host.mjs",
+    "vscode:prepublish": "node scripts/build-spell.mjs && node esbuild.mjs --minify",
+    "build:release": "node scripts/build-spell.mjs && node esbuild.mjs --minify",
+    "test:integration": "node scripts/build-spell.mjs && node esbuild.mjs && node test/integration/runTest.mjs",
+    "pretest": "node scripts/build-spell.mjs && node scripts/build-tests.mjs",
+    "package": "node esbuild.mjs --minify && node node_modules/@vscode/vsce/vsce package --allow-missing-repository --no-dependencies --readme-path README.md --baseContentUrl https://github.com/charles-xu/md-live-editor/blob/master --baseImagesUrl https://github.com/charles-xu/md-live-editor/raw/master",
+    "install:vsix": "npm run package && code --install-extension md-live-editor-0.9.5.vsix"
+  },
+  "dependencies": {
+    "@tiptap/core": "3.35.0",
+    "@tiptap/extension-code-block-lowlight": "3.35.0",
+    "@tiptap/extension-image": "3.35.0",
+    "@tiptap/extension-link": "3.35.0",
+    "@tiptap/extension-list": "^3.35.0",
+    "@tiptap/extension-mathematics": "3.35.0",
+    "@tiptap/extension-table": "3.35.0",
+    "@tiptap/markdown": "3.35.0",
+    "@tiptap/pm": "3.35.0",
+    "@tiptap/starter-kit": "3.35.0",
+    "katex": "0.16.22",
+    "lowlight": "3.3.0",
+    "markdown-it": "14.1.0",
+    "mermaid": "12.2.0"
+  },
+  "devDependencies": {
+    "@types/markdown-it": "^14.1.2",
+    "@types/node": "^20.14.0",
+    "@types/vscode": "1.90.0",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "0.25.0",
+    "jsdom": "^25.0.1",
+    "typescript": "5.9.2"
+  },
+  "publisher": "CharXu",
+  "capabilities": {
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "Markdown Live 需要读写工作区里的真实文件（图片落盘、导出、HTML 块），虚拟文件系统上没有这些能力。"
+    },
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "富文本视图会执行 Mermaid 与 KaTeX 渲染，并要求工作区内的图片读取权限。"
+    }
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/charles-xu/md-live-editor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/charles-xu/md-live-editor/issues"
+  },
+  "keywords": [
+    "markdown",
+    "wysiwyg",
+    "editor",
+    "docx",
+    "footnote",
+    "spell",
+    "spellcheck",
+    "typora"
+  ],
+  "homepage": "https://github.com/charles-xu/md-live-editor#readme"
+}

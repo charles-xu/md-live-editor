@@ -1,0 +1,79 @@
+/**
+ * Build every test-only bundle ONCE, sequentially.
+ *
+ * Each test file used to run its own esbuild; with four of them doing 13 MB
+ * TipTap/Mermaid bundles concurrently the suite stopped finishing. Node's test
+ * runner starts files in parallel, so the build has to live outside them.
+ */
+import * as esbuild from 'esbuild';
+
+const shared = {
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node20',
+  logLevel: 'silent',
+  external: ['jsdom', 'vscode'],
+};
+
+const builds = [
+  { ...shared, entryPoints: ['src/extension/sync/index.ts'], outfile: 'dist/test/sync.js' },
+  { ...shared, entryPoints: ['src/webview/presentationState.ts'], outfile: 'dist/test/presentationState.js' },
+  { ...shared, entryPoints: ['src/webview/slashMenu.ts'], outfile: 'dist/test/slashMenu.js' },
+  { ...shared, entryPoints: ['src/webview/frontmatter.ts'], outfile: 'dist/test/frontmatter.js' },
+  // 真实编辑器（含 mermaid NodeView），用于诊断渲染问题
+  { ...shared, entryPoints: ['src/webview/editor.ts'], outfile: 'dist/test/realEditor.js' },
+  { ...shared, entryPoints: ['src/webview/externalContent.ts'], outfile: 'dist/test/externalContent.js' },
+  { ...shared, entryPoints: ['src/webview/shortcuts.ts'], outfile: 'dist/test/shortcuts.js' },
+  { ...shared, entryPoints: ['src/webview/pasteNormalize.ts'], outfile: 'dist/test/pasteNormalize.js' },
+  { ...shared, entryPoints: ['src/webview/selection.ts'], outfile: 'dist/test/selection.js' },
+  { ...shared, entryPoints: ['src/webview/contextMenu.ts'], outfile: 'dist/test/contextMenu.js' },
+  { ...shared, entryPoints: ['src/webview/anchoredPrompt.ts'], outfile: 'dist/test/anchoredPrompt.js' },
+  { ...shared, entryPoints: ['src/webview/exportDialog.ts'], outfile: 'dist/test/exportDialog.js' },
+  { ...shared, entryPoints: ['src/extension/docxCore.ts'], outfile: 'dist/test/docxCore.js' },
+  { ...shared, entryPoints: ['src/extension/openExternal.ts'], outfile: 'dist/test/openExternal.js' },
+  { ...shared, entryPoints: ['src/webview/extensions/footnotes.ts'], outfile: 'dist/test/footnotes.js' },
+  { ...shared, entryPoints: ['src/extension/numbering.ts'], outfile: 'dist/test/numbering.js' },
+  { ...shared, entryPoints: ['src/webview/toolbar.ts'], outfile: 'dist/test/toolbar.js' },
+  { ...shared, entryPoints: ['src/webview/zoom.ts'], outfile: 'dist/test/zoom.js' },
+  { ...shared, entryPoints: ['src/webview/sourceAnchor.ts'], outfile: 'dist/test/sourceAnchor.js' },
+  { ...shared, entryPoints: ['src/webview/extensions/svgSanitize.ts'], outfile: 'dist/test/svgSanitize.js' },
+  { ...shared, entryPoints: ['src/extension/imageNames.ts'], outfile: 'dist/test/imageNames.js' },
+  { ...shared, entryPoints: ['src/webview/undoAnchor.ts'], outfile: 'dist/test/undoAnchor.js' },
+  { ...shared, entryPoints: ['src/webview/extensions/diagramViewer.ts'], outfile: 'dist/test/diagramViewer.js' },
+  { ...shared, entryPoints: ['src/webview/extensions/deferredLowlight.ts'], outfile: 'dist/test/deferredLowlight.js' },
+  { ...shared, entryPoints: ['src/webview/tableBarPlacement.ts'], outfile: 'dist/test/tableBarPlacement.js' },
+  { ...shared, entryPoints: ['src/webview/extensions/tableControls.ts'], outfile: 'dist/test/tableControls.js' },
+  { ...shared, entryPoints: ['src/webview/codeBlockToggle.ts'], outfile: 'dist/test/codeBlockToggle.js' },
+  { ...shared, entryPoints: ['src/webview/searchQuery.ts'], outfile: 'dist/test/searchQuery.js' },
+  { ...shared, entryPoints: ['src/webview/searchIndex.ts'], outfile: 'dist/test/searchIndex.js' },
+  { ...shared, entryPoints: ['src/webview/sourceIndent.ts'], outfile: 'dist/test/sourceIndent.js' },
+  { ...shared, entryPoints: ['src/webview/searchPanel.ts'], outfile: 'dist/test/searchPanel.js' },
+];
+
+for (const build of builds) {
+  await esbuild.build(build);
+  console.log('built', build.outfile);
+}
+
+/**
+ * `spellcheck.js` 与 `roundtripHarness.js` 必须**共享同一份** spellcheck 模块实例。
+ *
+ * 2026-11-29 拆 chunk 后出现的坑：`installDictionary()` 改的是「模块里的一个变量」，
+ * 而两个产物各自内联了一份 spellcheck.ts —— 测试调的是 A 那份，编辑器插件用的是 B
+ * 那份，于是「注入了词典却查不到任何词」。生产里不存在这个问题（webview 只有一个
+ * 入口），只有测试产物会把同一模块打两遍。
+ *
+ * 解法：这两个产物改成 splitting，共享 dist/test/shared/*.js 里的同一份模块。
+ * 其他产物之间没有这种「跨 bundle 共享可变状态」的关系，各自独立打包更快。
+ */
+await esbuild.build({
+  ...shared,
+  splitting: true,
+  outbase: 'src/webview',
+  entryNames: '[name]',
+  chunkNames: 'chunk-[hash]',
+  outdir: 'dist/test',
+  entryPoints: ['src/webview/extensions/spellcheck.ts', 'src/webview/roundtripHarness.ts'],
+});
+console.log('built dist/test/(spellcheck|roundtripHarness).js（共享 chunk）');

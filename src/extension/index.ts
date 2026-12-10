@@ -1,0 +1,315 @@
+import * as vscode from 'vscode';
+import { MarkdownLiveEditorProvider, type MermaidSelfTestReport } from './provider';
+import {
+  OutlineProvider,
+  extractHeadings,
+  headingNodeAtLine,
+  type Heading,
+  type HeadingNode,
+} from './outline';
+import type { SelfTestCase } from '../shared/protocol';
+import { registerDocxCommands } from './docxCommands';
+
+/** Shared log channel so renderer/host errors land in the Output panel. */
+export function createLogChannel(): vscode.OutputChannel {
+  return vscode.window.createOutputChannel('Markdown Live');
+}
+
+export function activate(context: vscode.ExtensionContext): {
+  outlineHeadings: (uri: vscode.Uri) => Heading[];
+  outlineTree: (uri: vscode.Uri) => HeadingNode[];
+  diagnosticsFor: (uri: vscode.Uri) => unknown;
+  runTypingSelfTest: (uri: vscode.Uri, sequences: string[]) => Promise<unknown[]>;
+  runMermaidSelfTest: (uri: vscode.Uri, sources: string[]) => Promise<MermaidSelfTestReport>;
+  runKeysSelfTest: (
+    uri: vscode.Uri,
+    cases: SelfTestCase[]
+  ) => Promise<Array<{ label: string; after: string; selected: string; prevented: boolean[]; missing: string[]; present: string[] }>>;
+} {
+  // 共享「输出」通道：激活失败、webview 渲染错误、未捕获异常全部落在这里，
+  // 用户在 视图 ⇄ 输出 ⇄ Markdown Live 里能直接看到，而不是只在被错过的 toast 里。
+  const log = createLogChannel();
+  context.subscriptions.push(log);
+
+  function logError(tag: string, error: unknown): void {
+    const msg = error instanceof Error ? `${error.message}\n${error.stack ?? ''}` : String(error);
+    log.appendLine(`[error] ${tag}: ${msg}`);
+  }
+
+  // provider/outline 由 activateInner 创建并返回，供公共 API 使用。
+  let provider: MarkdownLiveEditorProvider;
+  let outline: OutlineProvider;
+  let apiReturn: ReturnType<typeof buildApi>;
+
+  // 激活期间的任何异常都写进输出通道，而不是让扩展宿主悄悄失败。
+  try {
+    const inner = activateInner(context, log, logError);
+    provider = inner.provider;
+    outline = inner.outline;
+    apiReturn = inner.api;
+  } catch (error) {
+    logError('activate', error);
+    void vscode.window.showErrorMessage(
+      `Markdown Live 激活失败：${error instanceof Error ? error.message : String(error)}`
+    );
+    throw error;
+  }
+
+  return apiReturn;
+}
+
+function buildApi(
+  provider: MarkdownLiveEditorProvider,
+  outline: OutlineProvider
+): {
+  outlineHeadings: (uri: vscode.Uri) => Heading[];
+  outlineTree: (uri: vscode.Uri) => HeadingNode[];
+  diagnosticsFor: (uri: vscode.Uri) => unknown;
+  runTypingSelfTest: (uri: vscode.Uri, sequences: string[]) => Promise<unknown[]>;
+  runMermaidSelfTest: (uri: vscode.Uri, sources: string[]) => Promise<MermaidSelfTestReport>;
+  runKeysSelfTest: (
+    uri: vscode.Uri,
+    cases: SelfTestCase[]
+  ) => Promise<Array<{ label: string; after: string; selected: string; prevented: boolean[]; missing: string[]; present: string[] }>>;
+} {
+  return {
+    outlineHeadings: (uri: vscode.Uri) => {
+      const document = vscode.workspace.textDocuments.find(candidate => candidate.uri.toString() === uri.toString());
+      return document ? extractHeadings(document.getText()) : [];
+    },
+    outlineTree: (uri: vscode.Uri) => {
+      const document = vscode.workspace.textDocuments.find(candidate => candidate.uri.toString() === uri.toString());
+      if (!document) return [];
+      // Reuse the provider's own path so the API cannot disagree with what the
+      // panel renders.
+      outline.refresh(document);
+      return outline.outlineTree();
+    },
+    diagnosticsFor: (uri: vscode.Uri) => provider.diagnosticsFor(uri),
+    runTypingSelfTest: (uri: vscode.Uri, sequences: string[]) => provider.runTypingSelfTest(uri, sequences),
+    runMermaidSelfTest: (uri: vscode.Uri, sources: string[]) => provider.runMermaidSelfTest(uri, sources),
+    runKeysSelfTest: (uri, cases) => provider.runKeysSelfTest(uri, cases),
+  };
+}
+
+interface InnerActivate {
+  provider: MarkdownLiveEditorProvider;
+  outline: OutlineProvider;
+  api: ReturnType<typeof buildApi>;
+}
+
+function activateInner(
+  context: vscode.ExtensionContext,
+  log: vscode.OutputChannel,
+  logError: (tag: string, error: unknown) => void
+): InnerActivate {
+  const outline = new OutlineProvider();
+  /** The heading line the outline currently highlights, so it is revealed once. */
+  let currentOutlineLine = -1;
+  const provider = new MarkdownLiveEditorProvider(context, log, {
+    // The outline is the third pane that follows the viewport, so reporting
+    // stays on while it can be seen. `treeView` is created below; the callback
+    // reads it lazily, after a view can exist.
+    additionalFollower: () => treeView?.visible ?? false,
+    onViewportLine: (document, fileLine) => followOutline(document, fileLine),
+  });
+
+  context.subscriptions.push(
+    vscode.window.registerCustomEditorProvider(
+      MarkdownLiveEditorProvider.viewType,
+      provider,
+      {
+        // **Keep every markdown tab alive.** Switching away used to destroy the
+        // webview, and coming back had to re-download, re-parse and re-execute
+        // the entry bundle - measured 337 ms of script work plus 64 ms of paint
+        // for a 90-paragraph document (450-900 ms total). The same build loaded
+        // a second time in the same browser profile takes 63 ms, because V8's
+        // code cache is warm; a webview gets a fresh origin every time, so that
+        // cache never hits. The browser never shows this because its tabs are
+        // never unloaded.
+        //
+        // Cost of keeping them: measured ~6 MB JS heap for a text document and
+        // ~12 MB with one Mermaid diagram (scripts/tmp/perf/probe-heap.mjs).
+        // Hidden webviews cannot receive messages, so the host re-syncs content
+        // when the panel becomes visible again - see `onDidChangeViewState`.
+        webviewOptions: { retainContextWhenHidden: true },
+        supportsMultipleEditorsPerDocument: false,
+      }
+    )
+  );
+
+  const treeView = vscode.window.createTreeView('mdLive.outline', { treeDataProvider: outline });
+  context.subscriptions.push(treeView);
+  // The outline becoming visible is what turns viewport reporting on (and
+  // hiding it turns it off again), so the provider has to be told.
+  context.subscriptions.push(
+    treeView.onDidChangeVisibility(() => provider.refreshViewportWatch())
+  );
+
+  /**
+   * Show `fileLine` as the current chapter in the outline.
+   *
+   * Reveal only when the heading actually changed: `reveal` scrolls the tree
+   * and takes the selection, and doing that on every scroll frame would fight
+   * the user for the tree's scrollbar. `focus: false` is deliberate - revealing
+   * steals focus in some VS Code versions, and the user is typing in the editor.
+   *
+   * `fileLine` is 1-based and in the same convention as the tree's own lines
+   * (both come from the file on disk), so the only conversion is the 1-based to
+   * 0-based one. Everything crossing the wire is already a file line; the
+   * renderer is the side that owns the front-matter arithmetic.
+   */
+  const followOutline = (document: vscode.TextDocument, fileLine: number): void => {
+    // The outline already tracks the active document; a message for another
+    // file must not move the highlight.
+    if (activeMarkdownDocument() !== document) return;
+    outline.refresh(document);
+    const node = headingNodeAtLine(outline.outlineTree(), Math.max(0, fileLine - 1));
+    const line = node ? node.heading.line : -1;
+    if (line === currentOutlineLine) return;
+    currentOutlineLine = line;
+    if (line < 0) return;
+    const item = outline.itemAtLine(line);
+    if (item) void treeView.reveal(item, { select: true, focus: false, expand: true });
+  };
+
+  /**
+   * The outline follows the ACTIVE markdown tab, and it must follow it through
+   * external writes too - an agent editing the file, a Git checkout, a format
+   * on save. Debounced because it fires per keystroke otherwise.
+   */
+  let outlineTimer: NodeJS.Timeout | undefined;
+  const scheduleOutline = (document?: vscode.TextDocument): void => {
+    if (outlineTimer) clearTimeout(outlineTimer);
+    outlineTimer = setTimeout(() => {
+      outlineTimer = undefined;
+      // The highlighted line belongs to the PREVIOUS document: line 42 of one
+      // file is not line 42 of the next, and keeping it would silently skip the
+      // first reveal after a tab switch.
+      currentOutlineLine = -1;
+      outline.refresh(document ?? activeMarkdownDocument());
+    }, 250);
+  };
+
+  /**
+   * The URI of the active tab, whichever kind of editor it is.
+   *
+   * `window.activeTextEditor` is undefined whenever a custom editor is the
+   * active tab, so the tab group has to be asked first; the text-editor fallback
+   * covers a plain editor whose tab input carries no URI.
+   */
+  function activeTabUri(): vscode.Uri | undefined {
+    const active = vscode.window.tabGroups.all
+      .flatMap(group => group.tabs)
+      .find(tab => tab.isActive)?.input as { uri?: vscode.Uri } | undefined;
+    return active?.uri ?? vscode.window.activeTextEditor?.document.uri;
+  }
+
+  function activeMarkdownDocument(): vscode.TextDocument | undefined {
+    const uri = activeTabUri();
+    if (!uri) return undefined;
+    const key = uri.toString();
+    const document = vscode.workspace.textDocuments.find(
+      candidate => candidate.uri.toString() === key
+    );
+    if (!document) return undefined;
+    return document.languageId === 'markdown' || /\.(md|markdown)$/i.test(document.fileName)
+      ? document
+      : undefined;
+  }
+
+  context.subscriptions.push(
+    vscode.window.tabGroups.onDidChangeTabs(() => scheduleOutline()),
+    vscode.workspace.onDidChangeTextDocument(event => {
+      if (activeMarkdownDocument() === event.document) scheduleOutline(event.document);
+    }),
+    vscode.commands.registerCommand('mdLive.openWith', async (uri?: vscode.Uri) => {
+      const target = uri ?? vscode.window.activeTextEditor?.document.uri;
+      if (!target) return;
+      await vscode.commands.executeCommand(
+        'vscode.openWith',
+        target,
+        MarkdownLiveEditorProvider.viewType
+      );
+    }),
+    vscode.commands.registerCommand('mdLive.openSource', async () => {
+      // Running from the command palette means the rich view has focus; leave
+      // the reveal line to it, since only the renderer knows the viewport.
+      const document = activeMarkdownDocument() ?? vscode.window.activeTextEditor?.document;
+      if (!document) return;
+      // Typora's Source Code Mode equivalent: the same TextDocument, raw,
+      // beside - at the place the rich view is showing, not at line 1.
+      // `openSourceFor` is async, so it must be awaited: `!promise` is always
+      // false, which silently made the fallback below unreachable.
+      if (!(await provider.openSourceFor(document.uri))) {
+        await vscode.commands.executeCommand(
+          'vscode.openWith',
+          document.uri,
+          'default',
+          vscode.ViewColumn.Beside
+        );
+      }
+    }),
+    vscode.commands.registerCommand(
+      'mdLive.revealHeading',
+      async (heading: { text: string; level: number; line: number }) => {
+        const document = activeMarkdownDocument();
+        if (!document) return;
+        if (provider.revealHeading(document.uri, heading)) return;
+        // No live rich view: open the raw source at that line instead of
+        // pretending the jump worked.
+        const position = new vscode.Position(heading.line, 0);
+        await vscode.window.showTextDocument(document, {
+          selection: new vscode.Selection(position, position),
+          preview: false,
+        });
+      }
+    ),
+    vscode.commands.registerCommand('mdLive.diagnostics', async () => {
+      const uri = activeTabUri();
+      if (!uri) return;
+      const info = provider.diagnosticsFor(uri);
+      if (!info) {
+        void vscode.window.showInformationMessage('Markdown Live: 此文档当前没有活动的富文本视图。');
+        return;
+      }
+      void vscode.window.showInformationMessage(
+        `Markdown Live：就绪=${info.ready} 抑制写回=${info.suppressed} 改写块=${info.rewrittenBlocks} 渲染错误=${info.errors.length}`
+      );
+      // 顺带把诊断详情写进输出通道，方便回溯。
+      log.appendLine(`[diagnostics] uri=${uri.fsPath} ready=${info.ready} errors=${info.errors.length}`);
+    }),
+    // Ctrl+. 拼写快捷修复：VS Code 在编辑器焦点下把 Ctrl+. 默认路由给
+    // editor.action.quickFix，键盘事件不会送到 webview。所以把 Ctrl+. 在
+    // mdLive 编辑器中认领成这个命令（见 package.json keybindings），命令
+    // 广播给活动视图，渲染层执行与 webview keydown 完全相同的修复逻辑。
+    vscode.commands.registerCommand('mdLive.quickFixSpelling', async () => {
+      const uri = activeTabUri();
+      if (!uri) return;
+      const delivered = provider.quickFixSpelling(uri);
+      log.appendLine(`[quickFix] 广播 ${delivered ? 'OK' : '无就绪视图'} (ctrl+. 命令路径)`);
+    })
+  );
+
+  scheduleOutline();
+
+  // DOCX export is driven by the bundled docx pipeline scripts; it needs a
+  // flush hook to push the renderer's queued edits into the TextDocument, and a
+  // channel to the live webview because the export dialog is drawn there.
+  // Save is owned by docxCommands (a single save point), so only the pure
+  // flush is passed here.
+  registerDocxCommands(context, uri => provider.flush(uri), provider);
+
+  // 兜底：把未捕获的宿主侧异常也写进输出通道，避免"没有任何日志"的失败。
+  const onUnhandled: NodeJS.UnhandledRejectionListener = (reason) => {
+    logError('unhandledRejection', reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  context.subscriptions.push({ dispose: () => process.off('unhandledRejection', onUnhandled) });
+
+  return { provider, outline, api: buildApi(provider, outline) };
+}
+
+export function deactivate(): void {
+  // Everything is owned by the extension context subscriptions.
+}

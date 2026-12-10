@@ -1,0 +1,88 @@
+{
+  "profileVersion": 1,
+  "name": "fixture-precedence",
+  "source": "synthetic",
+  "units": {
+    "size": "半磅",
+    "spacing": "缇"
+  },
+  "page": {
+    "size": "A4",
+    "w": 11906,
+    "h": 16838,
+    "margins": {
+      "top": 886,
+      "right": 1797,
+      "bottom": 1440,
+      "left": 1797,
+      "header": 454,
+      "footer": 851,
+      "gutter": 0
+    }
+  },
+  "body": {
+    "fontLatin": "Calibri",
+    "fontEastAsia": "仿宋",
+    "sizeHalfPt": 19,
+    "bold": false,
+    "color": "000000",
+    "spacingBefore": 100,
+    "spacingAfter": 100,
+    "line": null,
+    "lineRule": null,
+    "align": null,
+    "samples": 1
+  },
+  "headings": {
+    "1": {
+      "fontLatin": "Calibri Light",
+      "fontEastAsia": "黑体",
+      "sizeHalfPt": 32,
+      "bold": true,
+      "color": "auto",
+      "spacingBefore": 100,
+      "spacingAfter": 100,
+      "line": null,
+      "lineRule": null,
+      "align": null,
+      "samples": 1
+    }
+  },
+  "table": {
+    "borderSz": 4,
+    "borderColor": "auto",
+    "cellMargin": 108
+  },
+  "list": {
+    "fontLatin": "Calibri",
+    "fontEastAsia": "仿宋",
+    "sizeHalfPt": 19
+  },
+  "code": {
+    "fontLatin": "Consolas",
+    "fontEastAsia": "宋体",
+    "sizeHalfPt": 18,
+    "shading": "F2F2F2",
+    "highlight": false
+  },
+  "quote": {
+    "indent": 240,
+    "indentRight": 120,
+    "shading": "F5F5F5",
+    "borderLeft": {
+      "sz": 24,
+      "space": 8,
+      "color": "7F7F7F"
+    }
+  },
+  "toc": {
+    "depth": 3,
+    "headingText": "目录"
+  },
+  "title": {
+    "fontEastAsia": "黑体",
+    "sizeHalfPt": 44,
+    "bold": true,
+    "align": "center"
+  }
+}
