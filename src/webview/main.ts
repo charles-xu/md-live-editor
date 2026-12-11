@@ -1382,10 +1382,11 @@ const exportDialogBridge: ExportDialogBridge = {
   browse: () => sendExportDialog({ action: 'browse' }),
   newTemplate: () => sendExportDialog({ action: 'newTemplate' }),
   newTemplatePick: () => sendExportDialog({ action: 'newTemplatePick' }),
-  newTemplateCreate: (name, sourcePath) => sendExportDialog({ action: 'newTemplateCreate', name, sourcePath }),
+  newTemplateCreate: (name, sourcePath, scope) =>
+    sendExportDialog({ action: 'newTemplateCreate', name, sourcePath, scope }),
   newTemplateBack: () => sendExportDialog({ action: 'newTemplateBack' }),
   abort: () => sendExportDialog({ action: 'abort' }),
-  deleteTemplate: name => sendExportDialog({ action: 'deleteTemplate', name }),
+  deleteTemplate: key => sendExportDialog({ action: 'deleteTemplate', key }),
   submit: values => sendExportDialog({ action: 'submit', values }),
   cancel: () => sendExportDialog({ action: 'cancel' }),
   openSettings: () => sendExportDialog({ action: 'openSettings' }),
@@ -1539,6 +1540,11 @@ window.addEventListener('message', event => {
       break;
     case 'edit.ack':
       sync.handleAck(message);
+      break;
+    case 'save.flush':
+      sync.flushForHost(() =>
+        vscode.postMessage({ type: 'save.flushed', requestId: message.requestId })
+      );
       break;
     case 'image.saved':
       imagePipeline.handleSaved(message);
@@ -1812,4 +1818,26 @@ window.addEventListener('beforeunload', () => {
     content: teardown.content,
     editReason: 'save-policy',
   });
+});
+
+/**
+ * Losing focus / visibility = the user is looking somewhere else, and the two
+ * panes share ONE TextDocument. Push the debounced keystrokes into it NOW, so
+ * the other pane (or VS Code's save prompt, on closing the last tab) sees the
+ * current bytes instead of a version up to 400 ms old.
+ *
+ * `beforeunload` alone is not enough: a closing webview's messages are not
+ * guaranteed to be delivered, while `blur` fires reliably before the tab is
+ * hidden or disposed.
+ */
+const flushOnLeaving = (): void => {
+  sync.flushForHost(() => {});
+};
+window.addEventListener('blur', flushOnLeaving);
+// `pagehide` fires on navigation/teardown as well as on hide, and unlike
+// `beforeunload` it is still delivered when the frame is being frozen - the
+// debounce window is the one place content can be lost, so it gets two nets.
+window.addEventListener('pagehide', flushOnLeaving);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) flushOnLeaving();
 });

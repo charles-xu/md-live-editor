@@ -32,10 +32,12 @@ const globalStore = new Map();
 /**
  * Hermetic template library.
  *
- * `getWorkspaceFolder` is stubbed to undefined, so the default templateFolder
- * resolves to `os.tmpdir()/.mdlive/templates` - which real end-to-end runs
- * leave files in. That made this smoke depend on whatever a previous session
- * happened to create. Pin it to a directory this file owns.
+ * `getWorkspaceFolder` is stubbed to undefined, so the default project
+ * templateFolder would resolve to nowhere - and it used to land in
+ * `os.tmpdir()/.mdlive/templates`, which real end-to-end runs leave files in.
+ * That made this smoke depend on whatever a previous session happened to
+ * create. Pin the GLOBAL library (where new templates go by default) to a
+ * directory this file owns.
  */
 const SMOKE_TEMPLATES = path.join(os.tmpdir(), 'mdlive-smoke-templates');
 
@@ -116,7 +118,8 @@ const vscodeStub = {
   },
   workspace: {
     getConfiguration: () => ({
-      get: (key, fallback) => (key === 'templateFolder' ? SMOKE_TEMPLATES : fallback),
+      get: (key, fallback) =>
+        key === 'globalTemplateFolder' ? SMOKE_TEMPLATES : key === 'templateFolder' ? '.mdlive/templates' : fallback,
     }),
     onDidChangeTextDocument: () => ({ dispose() {} }),
     onDidSaveTextDocument: () => ({ dispose() {} }),
@@ -411,6 +414,41 @@ assert.ok(
   assert.ok(basis, `写盘后必须刷新锚点底本，实际推送：${JSON.stringify(posted.map(m => m.type))}`);
   assert.equal(basis.content, longText, '底本必须是写盘后的文件字节');
 }
+// 宿主替渲染器保存之前，必须先把它防抖里还没发出的字节要出来。
+// 这条链是新加的 `save.flush` / `save.flushed`：不发就等 = 存的是 400 ms 前的字节；
+// 发了不等 = 存的是还没落进 TextDocument 的旧内容。两种都是「看起来保存成功」。
+{
+  posted = [];
+  const flushed = registered[0].provider.flush(document.uri);
+  const ask = posted.find(message => message.type === 'save.flush');
+  assert.ok(ask, `宿主 flush 必须先向渲染层要字节：${JSON.stringify(posted.map(m => m.type))}`);
+  assert.equal(typeof ask.requestId, 'string', 'flush 必须带 requestId 才能对上 ack');
+  // 没收到 ack 之前不能当作已排空 —— 用一个永远不会 resolve 的 ack 试探：
+  // `flushed` 此刻不该已经完成。
+  let settled = false;
+  void flushed.then(() => { settled = true; });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(settled, false, '没等到 save.flushed 就放行了，等于保存旧字节');
+  // 迟到的、requestId 对不上的 ack 不能顶替这一条。
+  await panel._handler({ type: 'save.flushed', requestId: 'flush-stale' });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(settled, false, 'requestId 对不上的 ack 被当成答案了');
+  await panel._handler({ type: 'save.flushed', requestId: ask.requestId });
+  await flushed;
+  assert.equal(settled, true, 'ack 到达后 flush 必须结束');
+
+  // 隐藏的 webview 收不到消息：等它只会烧掉超时，而它本来就什么都没攒着。
+  posted = [];
+  panel.visible = false;
+  await registered[0].provider.flush(document.uri);
+  panel.visible = true;
+  assert.equal(
+    posted.filter(message => message.type === 'save.flush').length,
+    0,
+    '对隐藏的 webview 不该发 save.flush'
+  );
+}
+
 // 没人在跟随视口时一个字节都不推；即使有人在跟，**同一份字节也不重复推**。
 // 后者是常态：打字的突发常常收敛到已经推过的内容上，整篇文档白推一遍正是
 // `viewport.watch` 这个开关要避免的代价。
@@ -719,7 +757,7 @@ fs.writeFileSync(path.join(SMOKE_TEMPLATES, '样板.page', 'header1.xml'), '<w:h
   posted = [];
   await panel._handler({ type: 'host.request', request: 'docx.exportDialog' });
   const reopened = posted.find(message => message.type === 'export.dialog.open');
-  assert.equal(reopened?.state.lastTemplate, '样板', '上次的模板没被沿用');
+  assert.equal(reopened?.state.lastTemplate, 'global:样板', '上次的模板没被沿用');
   assert.equal(reopened?.state.numbering, 'auto');
   // 上次的模板被删了：回到空，而不是换成字母序第一个。
   globalStore.set('mdLive.docx.lastChoices', { templateName: '已经不在了', numbering: 'auto' });
@@ -734,7 +772,7 @@ fs.writeFileSync(path.join(SMOKE_TEMPLATES, '样板.page', 'header1.xml'), '<w:h
     type: 'export.dialog',
     action: 'submit',
     values: {
-      templateName: '样板',
+      templateKey: 'global:样板',
       numbering: 'off',
       toc: false,
       tocDepth: 3,
@@ -786,7 +824,11 @@ fs.writeFileSync(path.join(SMOKE_TEMPLATES, '样板.page', 'header1.xml'), '<w:h
       const src = path.join(SMOKE_TEMPLATES, '..', 'smoke-源.docx');
       const md = path.join(SMOKE_TEMPLATES, '..', 'smoke-源.md');
       fs.writeFileSync(md, '# 标题\n\n正文\n', 'utf8');
-      spawnSync(process.execPath, [path.join(skill, 'scripts', 'md2docx.mjs'), md, '-o', src], { stdio: 'ignore' });
+      // `--no-style`: md2docx otherwise insists on `<stem>.style.json` next to
+      // the source and exits, so this generator ALWAYS produced nothing and the
+      // whole-chain block silently skipped. The factory template is all this
+      // test needs.
+      spawnSync(process.execPath, [path.join(skill, 'scripts', 'md2docx.mjs'), md, '--no-style', '-o', src], { stdio: 'ignore' });
       if (!fs.existsSync(src)) {
         console.log('SKIP 新建模板全链路（造不出源 docx）');
       } else {
@@ -803,6 +845,7 @@ fs.writeFileSync(path.join(SMOKE_TEMPLATES, '样板.page', 'header1.xml'), '<w:h
           action: 'newTemplateCreate',
           name: '对话框新建的',
           sourcePath: src,
+          scope: 'global',
         });
         const after = posted.filter(message => message.type === 'export.dialog.state').at(-1);
         assert.ok(after, '新建后没重推 state');
@@ -810,8 +853,8 @@ fs.writeFileSync(path.join(SMOKE_TEMPLATES, '样板.page', 'header1.xml'), '<w:h
           after.state.templates.some(t => t.name === '对话框新建的'),
           `新模板没进列表：${JSON.stringify(after.state.templates.map(t => t.name))}`
         );
-        assert.equal(after.state.lastTemplate, '对话框新建的', '新建后必须自动选中，否则看起来像没反应');
-        assert.match(after.state.notice ?? '', /已创建并选中/, '新建后必须有可见提示');
+        assert.equal(after.state.lastTemplate, 'global:对话框新建的', '新建后必须自动选中，否则看起来像没反应');
+        assert.match(after.state.notice ?? '', /已创建/, '新建后必须有可见提示');
         assert.ok(after.state.revision > before, 'revision 必须递增，否则对话框会把它当普通刷新');
         console.log('✓ 新建模板全链路（内置管线作源 docx 生成器）通过');
         fs.rmSync(src, { force: true });
@@ -830,7 +873,7 @@ fs.writeFileSync(path.join(SMOKE_TEMPLATES, '样板.page', 'header1.xml'), '<w:h
   await panel._handler({
     type: 'export.dialog',
     action: 'submit',
-    values: { templateName: null, numbering: 'auto', toc: false, tocDepth: 3, page: 'a4', margins: '', outputPath: 'D:/x.docx' },
+    values: { templateKey: null, numbering: 'auto', toc: false, tocDepth: 3, page: 'a4', margins: '', outputPath: 'D:/x.docx' },
   });
   assert.ok(
     output.some(([level, text]) => level === 'warning' && String(text).includes('对话框已失效')),

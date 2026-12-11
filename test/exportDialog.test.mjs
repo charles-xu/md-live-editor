@@ -174,12 +174,19 @@ const state = (over = {}) => ({
   fileName: '规范v3.md',
   outputPath: 'D:/out/规范v3.docx',
   templates: [
-    { name: '公司规范', hasFurniture: true, furniture: ['页眉', '页脚'], profilePath: 'D:/t/公司规范.style.json' },
-    { name: '极简', hasFurniture: false, furniture: [], profilePath: 'D:/t/极简.style.json' },
+    {
+      key: 'global:公司规范', name: '公司规范', scope: 'global',
+      hasFurniture: true, furniture: ['页眉', '页脚'], profilePath: 'D:/t/公司规范.style.json',
+    },
+    {
+      key: 'project:极简', name: '极简', scope: 'project',
+      hasFurniture: false, furniture: [], profilePath: 'D:/t/极简.style.json',
+    },
   ],
-  lastTemplate: '公司规范',
+  lastTemplate: 'global:公司规范',
   numbering: 'auto',
-  templateFolder: 'D:/t',
+  templateFolder: 'D:/global-templates',
+  projectTemplateFolder: 'D:/t',
   revision: 0,
   ...over,
 });
@@ -191,10 +198,10 @@ function freshBridge() {
     browse: () => seen.push(['browse']),
     newTemplate: () => seen.push(['newTemplate']),
     newTemplatePick: () => seen.push(['newTemplatePick']),
-    newTemplateCreate: (name, sourcePath) => seen.push(['newTemplateCreate', name, sourcePath]),
+    newTemplateCreate: (name, sourcePath, scope) => seen.push(['newTemplateCreate', name, sourcePath, scope]),
     newTemplateBack: () => seen.push(['newTemplateBack']),
     abort: () => seen.push(['abort']),
-    deleteTemplate: name => seen.push(['deleteTemplate', name]),
+    deleteTemplate: key => seen.push(['deleteTemplate', key]),
     submit: values => seen.push(['submit', values]),
     cancel: () => seen.push(['cancel']),
     openSettings: () => seen.push(['openSettings']),
@@ -207,9 +214,9 @@ const btn = text => Array.from(document.querySelectorAll('.mle-dlg-btn')).find(x
 
 test('对话框只有三项：模板、章节自动编码、输出位置', () => {
   const b = freshBridge();
-  dlg.openExportDialog(state({ numbering: 'off', lastTemplate: '极简' }), b);
+  dlg.openExportDialog(state({ numbering: 'off', lastTemplate: 'project:极简' }), b);
   assert.ok(document.querySelector('.mle-dlg'), '对话框没渲染');
-  assert.equal(fieldOf('template').value, '极简', '没沿用上次模板');
+  assert.equal(fieldOf('template').value, 'project:极简', '没沿用上次模板');
   assert.equal(fieldOf('numbering').checked, false, 'numbering=off 却没取消勾选');
   assert.equal(fieldOf('output').value, 'D:/out/规范v3.docx');
   // 版面（目录 / 页面 / 页边距）已按要求移除，它让对话框长得像设置页
@@ -222,8 +229,8 @@ test('对话框只有三项：模板、章节自动编码、输出位置', () =>
   assert.match(document.querySelector('.mle-dlg-check').textContent, /章节自动编码/);
   // 模板要能看出有没有页眉页脚，否则用户不知道为什么会丢家具
   const opts = Array.from(fieldOf('template').options).map(o => o.textContent);
-  assert.match(opts.join('|'), /公司规范（含页眉 \/ 页脚）/);
-  assert.match(opts.join('|'), /极简（仅字体版式）/);
+  assert.match(opts.join('|'), /公司规范（全局 · 含页眉 \/ 页脚）/);
+  assert.match(opts.join('|'), /极简（项目 · 仅字体版式）/);
 });
 
 test('复选框勾=带编号、不勾=不带，提交只交三个值', () => {
@@ -231,13 +238,13 @@ test('复选框勾=带编号、不勾=不带，提交只交三个值', () => {
   dlg.openExportDialog(state({ numbering: 'off' }), b);
   assert.equal(dlg.exportDialogValues().numbering, 'off');
   fieldOf('numbering').checked = true;
-  fieldOf('template').value = '公司规范';
+  fieldOf('template').value = 'global:公司规范';
   fieldOf('output').value = 'D:/x/y.docx';
   q('.mle-dlg-btn.is-primary').click();
   assert.equal(b.seen.length, 1);
   assert.deepEqual(b.seen[0], [
     'submit',
-    { templateName: '公司规范', numbering: 'auto', outputPath: 'D:/x/y.docx' },
+    { templateKey: 'global:公司规范', numbering: 'auto', outputPath: 'D:/x/y.docx' },
   ]);
 });
 
@@ -248,18 +255,18 @@ test('复选框勾=带编号、不勾=不带，提交只交三个值', () => {
  */
 test('新建模板后必须自动选中并给出可见反馈', () => {
   const b = freshBridge();
-  dlg.openExportDialog(state({ lastTemplate: '极简' }), b);
-  assert.equal(fieldOf('template').value, '极简');
+  dlg.openExportDialog(state({ lastTemplate: 'project:极简' }), b);
+  assert.equal(fieldOf('template').value, 'project:极简');
 
   dlg.updateExportDialog(
     state({
       revision: 1,
-      lastTemplate: '新模板',
-      templates: [...state().templates, { name: '新模板', hasFurniture: true, furniture: ['页眉'], profilePath: 'p' }],
+      lastTemplate: 'global:新模板',
+      templates: [...state().templates, { key: 'global:新模板', name: '新模板', scope: 'global', hasFurniture: true, furniture: ['页眉'], profilePath: 'p' }],
       notice: '模板「新模板」已创建并选中（含页眉）。',
     })
   );
-  assert.equal(fieldOf('template').value, '新模板', '新建后没选中新模板');
+  assert.equal(fieldOf('template').value, 'global:新模板', '新建后没选中新模板');
   assert.match(document.querySelector('.mle-dlg-status').textContent, /已创建并选中/);
   assert.equal(document.querySelector('.mle-dlg-status').classList.contains('is-error'), true);
   assert.equal(q('.mle-dlg-btn.is-danger').disabled, false, '选中新模板后删除按钮该可用');
@@ -268,7 +275,7 @@ test('新建模板后必须自动选中并给出可见反馈', () => {
 test('普通刷新（revision 不变）保留用户已改的选择', () => {
   const b = freshBridge();
   dlg.openExportDialog(state(), b);
-  fieldOf('template').value = '公司规范';
+  fieldOf('template').value = 'global:公司规范';
   fieldOf('numbering').checked = false;
   fieldOf('output').value = 'D:/keep/me.docx';
 
@@ -277,9 +284,9 @@ test('普通刷新（revision 不变）保留用户已改的选择', () => {
   assert.deepEqual(b.seen, [['newTemplate']]);
 
   dlg.updateExportDialog(
-    state({ revision: 0, templates: [...state().templates, { name: 'X', hasFurniture: false, furniture: [], profilePath: 'p' }] })
+    state({ revision: 0, templates: [...state().templates, { key: 'global:X', name: 'X', scope: 'global', hasFurniture: false, furniture: [], profilePath: 'p' }] })
   );
-  assert.equal(fieldOf('template').value, '公司规范', '普通刷新丢了已选模板');
+  assert.equal(fieldOf('template').value, 'global:公司规范', '普通刷新丢了已选模板');
   assert.equal(fieldOf('numbering').checked, false, '普通刷新改了用户的勾选');
   assert.equal(fieldOf('output').value, 'D:/keep/me.docx', '普通刷新丢了输出路径');
 });
@@ -287,13 +294,13 @@ test('普通刷新（revision 不变）保留用户已改的选择', () => {
 test('被删掉的模板不再停留在选中态，也不静默换成别的', () => {
   const b = freshBridge();
   dlg.openExportDialog(state(), b);
-  fieldOf('template').value = '公司规范';
+  fieldOf('template').value = 'global:公司规范';
   dlg.updateExportDialog({
     ...state({ revision: 1, templates: [state().templates[1]], lastTemplate: null }),
     notice: '模板「公司规范」已删除，已改回「不使用模板」；需要的话请手动选一个。',
   });
   assert.equal(fieldOf('template').value, '', '幽灵模板还挂着');
-  assert.equal(dlg.exportDialogValues().templateName, null, 'collect 还在交旧名字');
+  assert.equal(dlg.exportDialogValues().templateKey, null, 'collect 还在交旧名字');
   assert.match(document.querySelector('.mle-dlg-status').textContent, /已删除.*手动选一个/);
 });
 
@@ -385,6 +392,7 @@ test('导出中点遮罩不关窗', () => {
 const draft = (over = {}) => ({
   sourcePath: 'D:/docs/公司模板.docx',
   suggestedName: '公司模板',
+  scope: 'global',
   ...over,
 });
 
@@ -413,7 +421,42 @@ test('步骤里创建：把名字和源文件一起交给宿主', () => {
   dlg.openExportDialog(state({ newTemplate: draft() }), b);
   fieldOf('newTemplate').value = ' 我的模板 ';
   btn('创建模板').click();
-  assert.deepEqual(b.seen, [['newTemplateCreate', '我的模板', 'D:/docs/公司模板.docx']]);
+  assert.deepEqual(b.seen, [['newTemplateCreate', '我的模板', 'D:/docs/公司模板.docx', 'global']]);
+});
+
+/**
+ * 保存到哪必须让用户在**创建之前**选一次，默认全局；没有工作区时「项目」不可用。
+ *
+ * 两套库的区别对用户是真实的选择（全局 = 所有项目共用；项目 = 随仓库提交），
+ * 替用户决定或事后才让他发现，就是「模板跑到别的项目里去了」。
+ */
+test('新建步骤问「保存到」：默认全局，切到项目会带上项目', () => {
+  const b = freshBridge();
+  dlg.openExportDialog(state({ newTemplate: draft() }), b);
+  assert.equal(fieldOf('scope-global').checked, true, '默认必须是全局');
+  assert.equal(fieldOf('scope-project').checked, false);
+  assert.match(fieldOf('scopeHint').textContent, /全局库：D:\/global-templates/, '没显示全局库位置');
+
+  fieldOf('scope-project').checked = true;
+  fieldOf('scope-project').dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  assert.match(fieldOf('scopeHint').textContent, /项目库：D:\/t/, '切到项目后提示没换');
+  btn('创建模板').click();
+  assert.deepEqual(b.seen, [['newTemplateCreate', '公司模板', 'D:/docs/公司模板.docx', 'project']]);
+});
+
+test('没有工作区时「项目」是禁用的，提交永远是全局', () => {
+  const b = freshBridge();
+  // 宿主推来一个「记住的是 project」的草稿，但这一侧没有项目库：必须回落到
+  // 全局，而且**单选控件的状态要跟着回落**（否则屏幕上勾着项目、提交的是全局）。
+  dlg.openExportDialog(
+    state({ newTemplate: draft({ scope: 'project' }), projectTemplateFolder: null }),
+    b
+  );
+  assert.equal(fieldOf('scope-project').disabled, true, '无工作区时项目应为禁用');
+  assert.equal(fieldOf('scope-global').checked, true, '禁用项不该是选中态');
+  assert.equal(fieldOf('scope-project').checked, false, '禁用项不该是选中态');
+  btn('创建模板').click();
+  assert.equal(b.seen[0]?.[3], 'global', '无项目库时必须提交到全局');
 });
 
 test('名称为空就地拦住，不打扰宿主', () => {
@@ -435,7 +478,7 @@ test('宿主把步骤推回来带错误时，保留用户输的名字并显示�
 test('返回把表单恢复成用户离开时的样子', () => {
   const b = freshBridge();
   dlg.openExportDialog(state(), b);
-  fieldOf('template').value = '极简';
+  fieldOf('template').value = 'project:极简';
   fieldOf('numbering').checked = false;
   fieldOf('output').value = 'D:/drafts/temp.docx';
 
@@ -444,7 +487,7 @@ test('返回把表单恢复成用户离开时的样子', () => {
   btn('返回').click();
 
   assert.equal(dlg.exportDialogNewTemplateStep(), false, '返回后还在步骤里');
-  assert.equal(fieldOf('template').value, '极简', '返回丢了模板选择');
+  assert.equal(fieldOf('template').value, 'project:极简', '返回丢了模板选择');
   assert.equal(fieldOf('numbering').checked, false, '返回丢了勾选');
   assert.equal(fieldOf('output').value, 'D:/drafts/temp.docx', '返回丢了输出路径');
   assert.deepEqual(b.seen, [['newTemplateBack']], '返回没通知宿主');
@@ -459,17 +502,17 @@ test('步骤里重新选择走宿主，取消选择则留在原步骤', () => {
 
 test('创建成功后宿主改选：步骤消失，新模板显示为已选', () => {
   const b = freshBridge();
-  dlg.openExportDialog(state({ newTemplate: draft(), lastTemplate: '极简' }), b);
+  dlg.openExportDialog(state({ newTemplate: draft(), lastTemplate: 'project:极简' }), b);
   dlg.updateExportDialog(
     state({
       revision: 1,
-      lastTemplate: '公司模板',
-      templates: [...state().templates, { name: '公司模板', hasFurniture: true, furniture: ['页眉'], profilePath: 'p' }],
+      lastTemplate: 'global:公司模板',
+      templates: [...state().templates, { key: 'global:公司模板', name: '公司模板', scope: 'global', hasFurniture: true, furniture: ['页眉'], profilePath: 'p' }],
       notice: '模板「公司模板」已创建并选中（含页眉）。',
     })
   );
   assert.equal(dlg.exportDialogNewTemplateStep(), false, '创建成功后还停在步骤里');
-  assert.equal(fieldOf('template').value, '公司模板', '新模板没显示成已选');
+  assert.equal(fieldOf('template').value, 'global:公司模板', '新模板没显示成已选');
   assert.match(q('.mle-dlg-status').textContent, /已创建并选中/);
 });
 
@@ -494,12 +537,12 @@ test('删除按钮：没选模板时禁用，选了就把名字交给宿主', ()
   dlg.openExportDialog(state({ lastTemplate: null }), b);
   assert.equal(q('.mle-dlg-btn.is-danger').disabled, true, '未选模板却可删除');
 
-  fieldOf('template').value = '公司规范';
+  fieldOf('template').value = 'global:公司规范';
   fieldOf('template').dispatchEvent(new dom.window.Event('change', { bubbles: true }));
   assert.equal(q('.mle-dlg-btn.is-danger').disabled, false, '选了模板还是禁用');
   q('.mle-dlg-btn.is-danger').click();
-  assert.deepEqual(b.seen, [['deleteTemplate', '公司规范']]);
-  assert.equal(dlg.exportDialogValues().templateName, '公司规范');
+  assert.deepEqual(b.seen, [['deleteTemplate', 'global:公司规范']]);
+  assert.equal(dlg.exportDialogValues().templateKey, 'global:公司规范');
 });
 
 test('浏览按钮走宿主，路径回填', () => {

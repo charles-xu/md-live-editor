@@ -32,10 +32,10 @@ export interface ExportDialogBridge {
   browse(): void;
   newTemplate(): void;
   newTemplatePick(): void;
-  newTemplateCreate(name: string, sourcePath: string): void;
+  newTemplateCreate(name: string, sourcePath: string, scope: 'global' | 'project'): void;
   newTemplateBack(): void;
   abort(): void;
-  deleteTemplate(name: string): void;
+  deleteTemplate(key: string): void;
   submit(values: ExportDialogValues): void;
   cancel(): void;
   openSettings(): void;
@@ -90,14 +90,14 @@ function collect(): ExportDialogValues {
     // what the user typed.
     return (
       formSnapshot ?? {
-        templateName: state?.lastTemplate ?? null,
+        templateKey: state?.lastTemplate ?? null,
         numbering: state?.numbering ?? 'auto',
         outputPath: state?.outputPath ?? '',
       }
     );
   }
   const values: ExportDialogValues = {
-    templateName: refs.template.value === '' ? null : refs.template.value,
+    templateKey: refs.template.value === '' ? null : refs.template.value,
     numbering: refs.numbering.checked ? 'auto' : 'off',
     outputPath: refs.output.value.trim(),
   };
@@ -105,10 +105,13 @@ function collect(): ExportDialogValues {
   return values;
 }
 
-function templateOptionLabel(name: string): string {
-  const found = state?.templates.find(item => item.name === name);
-  if (!found) return name;
-  return found.furniture.length > 0 ? `${name}（含${found.furniture.join(' / ')}）` : `${name}（仅字体版式）`;
+function templateOptionLabel(key: string): string {
+  const found = state?.templates.find(item => item.key === key);
+  if (!found) return key;
+  const where = found.scope === 'global' ? '全局' : '项目';
+  return found.furniture.length > 0
+    ? `${found.name}（${where} · 含${found.furniture.join(' / ')}）`
+    : `${found.name}（${where} · 仅字体版式）`;
 }
 
 /* ------------------------------------------------------ the 新建模板 step */
@@ -142,7 +145,6 @@ function renderNewTemplate(draft: ExportNewTemplateDraft): void {
   const nameField = el('div', 'mle-dlg-field');
   const nameHead = el('div', 'mle-dlg-field-head');
   nameHead.append(el('span', 'mle-dlg-field-label', '模板名称'));
-  nameHead.append(el('span', 'mle-dlg-field-hint', `模板库：${state?.templateFolder ?? '（未配置）'}`));
   const name = el('input');
   name.type = 'text';
   name.spellcheck = false;
@@ -154,13 +156,71 @@ function renderNewTemplate(draft: ExportNewTemplateDraft): void {
     el('div', 'mle-dlg-field-note', '会成为模板库里的文件名；导出时选它就套用这套字体、版式与页眉页脚。')
   );
 
+  /**
+   * 保存到哪：明确问一次，默认「全局」。
+   *
+   * 全局库和项目库的区别对用户是真实的选择（前者所有项目共用，后者随仓库
+   * 提交给团队），默认落哪儿都不能替用户决定，也不能事后才让他发现模板
+   * 「跑到别的项目里去了」。没有工作区时项目库这一项就不出现。
+   */
+  const scopeField = el('div', 'mle-dlg-field');
+  const scopeHead = el('div', 'mle-dlg-field-head');
+  scopeHead.append(el('span', 'mle-dlg-field-label', '保存到'));
+  scopeField.append(scopeHead);
+  const scopeRow = el('div', 'mle-dlg-inline');
+  const scopeName = `mle-template-scope-${Math.random().toString(36).slice(2, 8)}`;
+  // Reserve the fallback BEFORE the radios are built: forcing it afterwards
+  // would leave the disabled 项目 radio drawn as checked while the value
+  // actually submitted is 全局.
+  const projectAvailable = Boolean(state?.projectTemplateFolder);
+  let scopeChoice: 'global' | 'project' =
+    projectAvailable || draft.scope === 'global' ? draft.scope : 'global';
+  const makeScope = (
+    value: 'global' | 'project',
+    label: string,
+    hint: string,
+    disabled: boolean
+  ): HTMLLabelElement => {
+    const radio = el('input');
+    radio.type = 'radio';
+    radio.name = scopeName;
+    radio.value = value;
+    radio.setAttribute('data-field', `scope-${value}`);
+    radio.checked = scopeChoice === value;
+    radio.disabled = disabled;
+    radio.addEventListener('change', () => {
+      if (!radio.checked) return;
+      scopeChoice = value;
+      hintEl.textContent = currentHint();
+    });
+    const wrap = el('label', 'mle-dlg-check', label);
+    wrap.prepend(radio);
+    wrap.title = hint;
+    return wrap;
+  };
+  const currentHint = (): string =>
+    scopeChoice === 'project'
+      ? `项目库：${state?.projectTemplateFolder ?? ''}（随仓库提交给团队）`
+      : `全局库：${state?.templateFolder ?? ''}（所有项目共用）`;
+  const globalRadio = makeScope('global', '全局', '所有项目共用，推荐', false);
+  const projectRadio = makeScope(
+    'project',
+    '项目',
+    projectAvailable ? '只属于当前工作区，可随仓库提交' : '当前没有打开工作区',
+    !projectAvailable
+  );
+  scopeRow.append(globalRadio, projectRadio);
+  const hintEl = el('div', 'mle-dlg-field-hint', currentHint());
+  hintEl.setAttribute('data-field', 'scopeHint');
+  scopeField.append(scopeRow, hintEl);
+
   if (draft.error) {
     const error = el('div', 'mle-dlg-field-error', draft.error);
     error.setAttribute('data-field', 'newTemplateError');
     nameField.append(error);
   }
 
-  body.replaceChildren(source, nameField);
+  body.replaceChildren(source, nameField, scopeField);
 
   const back = el('button', 'mle-dlg-btn', '返回');
   back.type = 'button';
@@ -184,7 +244,7 @@ function renderNewTemplate(draft: ExportNewTemplateDraft): void {
     }
     create.setAttribute('disabled', 'disabled');
     setStatus('正在抽取模板…', 'busy');
-    bridge?.newTemplateCreate(trimmed, draft.sourcePath);
+    bridge?.newTemplateCreate(trimmed, draft.sourcePath, scopeChoice);
   };
   create.addEventListener('click', commit);
   name.addEventListener('keydown', event => {
@@ -303,15 +363,15 @@ function renderForm(values: ExportDialogValues): void {
   template.append(none);
   for (const item of templates) {
     const option = el('option');
-    option.value = item.name;
-    option.textContent = templateOptionLabel(item.name);
+    option.value = item.key;
+    option.textContent = templateOptionLabel(item.key);
     option.title = item.profilePath;
     template.append(option);
   }
   // A template that no longer exists falls back to "none" instead of silently
   // substituting a different style.
   template.value =
-    values.templateName && templates.some(t => t.name === values.templateName) ? values.templateName : '';
+    values.templateKey && templates.some(t => t.key === values.templateKey) ? values.templateKey : '';
   templateRow.append(template);
 
   const create = el('button', 'mle-dlg-btn', '新建…');
@@ -325,11 +385,11 @@ function renderForm(values: ExportDialogValues): void {
 
   const remove = el('button', 'mle-dlg-btn is-danger', '删除');
   remove.type = 'button';
-  remove.disabled = !values.templateName;
+  remove.disabled = !values.templateKey;
   remove.title = '删除当前选中的模板';
   remove.addEventListener('click', () => {
-    const name = refs?.template.value || '';
-    if (name) bridge?.deleteTemplate(name);
+    const key = refs?.template.value || '';
+    if (key) bridge?.deleteTemplate(key);
   });
   template.addEventListener('change', () => {
     if (refs) refs.remove.disabled = refs.template.value === '';
@@ -339,8 +399,27 @@ function renderForm(values: ExportDialogValues): void {
   const templateField = el('div', 'mle-dlg-field');
   const templateHead = el('div', 'mle-dlg-field-head');
   templateHead.append(el('span', 'mle-dlg-field-label', '模板'));
-  templateHead.append(el('span', 'mle-dlg-field-hint', `模板库：${state?.templateFolder ?? '（未配置）'}`));
   templateField.append(templateHead, templateRow);
+  // 两套库并存时，「模板从哪来」必须说清楚：同一个模板名在两套库里是两份文件，
+  // 下拉项里已经标了「全局 / 项目」，这里再把两个目录摊开。
+  const libraryHint = el(
+    'div',
+    'mle-dlg-field-note',
+    state?.projectTemplateFolder
+      ? `项目库优先于全局库 · 全局：${state.templateFolder} · 项目：${state.projectTemplateFolder}`
+      : `全局库：${state?.templateFolder ?? '（未配置）'}`
+  );
+  libraryHint.setAttribute('data-field', 'templateLibraries');
+  templateField.append(libraryHint);
+  if ((state?.shadowedTemplates ?? []).length > 0) {
+    templateField.append(
+      el(
+        'div',
+        'mle-dlg-field-note',
+        `全局库里同名但未列出（项目库优先）：${(state?.shadowedTemplates ?? []).join('、')}`
+      )
+    );
+  }
 
   // --- 章节自动编码：一个复选框，勾了就带，不勾就不带 ---------------------
   const numbering = el('input');
@@ -490,7 +569,7 @@ function isReachable(node: HTMLElement): boolean {
 }
 
 function fromState(s: ExportDialogState): ExportDialogValues {
-  return { templateName: s.lastTemplate, numbering: s.numbering, outputPath: s.outputPath };
+  return { templateKey: s.lastTemplate, numbering: s.numbering, outputPath: s.outputPath };
 }
 
 export function openExportDialog(next: ExportDialogState, handler: ExportDialogBridge): void {
@@ -603,8 +682,8 @@ export function updateExportDialog(next: ExportDialogState): void {
     // snapshotted it on the way in.
     renderNewTemplate(next.newTemplate);
   } else {
-    const stillThere = keep.templateName && next.templates.some(t => t.name === keep.templateName);
-    renderForm({ ...keep, templateName: stillThere ? keep.templateName : null });
+    const stillThere = keep.templateKey && next.templates.some(t => t.key === keep.templateKey);
+    renderForm({ ...keep, templateKey: stillThere ? keep.templateKey : null });
     formSnapshot = null;
   }
   if (next.notice) setStatus(next.notice, 'error');

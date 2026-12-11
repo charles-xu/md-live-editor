@@ -111,6 +111,11 @@ interface ViewState {
   /** Whether the renderer is currently asked to report its viewport line. */
   watching?: boolean;
   /**
+   * Resolves a pending `save.flush` request. Keyed by requestId so a late
+   * answer to a timed-out request cannot resolve a newer one.
+   */
+  flushWaiters: Map<string, () => void>;
+  /**
    * The file bytes last handed to the renderer as its block -> line map basis.
    * Deduplicates: a suppressed write-back keeps the bytes, and a typing burst
    * often settles on text we already sent - re-sending the whole document for
@@ -358,6 +363,7 @@ export class MarkdownLiveEditorProvider implements vscode.CustomTextEditorProvid
       mermaidWaiters: [],
       keysWaiters: [],
       echoSkips: 0,
+      flushWaiters: new Map(),
     };
     if (!this.views.has(key)) this.views.set(key, new Set());
     this.views.get(key)!.add(view);
@@ -390,6 +396,14 @@ export class MarkdownLiveEditorProvider implements vscode.CustomTextEditorProvid
         // so the dirty indicator and any format-on-save stay native.
         await coordinator.flush();
         await vscode.commands.executeCommand('workbench.action.files.save');
+        return;
+      }
+      if (message.type === 'save.flushed') {
+        const done = view.flushWaiters.get(message.requestId);
+        if (done) {
+          view.flushWaiters.delete(message.requestId);
+          done();
+        }
         return;
       }
       if (isEditMessage(message)) {
@@ -484,7 +498,65 @@ export class MarkdownLiveEditorProvider implements vscode.CustomTextEditorProvid
         this.lastApplied.delete(key);
         this.lastAppliedSource.delete(key);
       }
+      // The rich view and the raw source pane are two TABS onto ONE
+      // TextDocument. VS Code asks "do you want to save?" per tab, so closing
+      // one of the two asks about a file the other is still editing - and
+      // answering "Don't Save" reverts the SHARED buffer, which is how the
+      // content of the pane that stays open used to vanish. That is the
+      // "two editors" complaint.
+      //
+      // Rule: while some other editor for this document remains, persist
+      // silently - closing one pane is not a decision about the file. When this
+      // was the LAST editor, do nothing and let VS Code's own prompt be the
+      // reminder, which is the "ask me on the last close" behaviour asked for.
+      if (document.isDirty) void this.persistIfStillShown(document);
     });
+  }
+
+  /**
+   * Save a document that another editor still has open.
+   *
+   * `flush` runs first so the bytes written are the bytes on screen (the
+   * renderer debounces its writes). Saving is what keeps VS Code from asking
+   * whether to keep changes when ONE of the two panes closes; with the last
+   * pane there is nothing to suppress and the native prompt must stand.
+   */
+  private async persistIfStillShown(document: vscode.TextDocument): Promise<void> {
+    // An untitled buffer has no path: `save()` would open the system save
+    // dialog on every pane switch. Its content lives in the shared buffer, so
+    // nothing is lost by skipping - the native prompt handles it.
+    if (document.uri.scheme !== 'file') return;
+    try {
+      await this.flush(document.uri);
+    } catch {
+      // A wedged queue must not stop the save below.
+    }
+    if (!document.isDirty) return;
+    if (!this.hasOtherEditorFor(document)) return;
+    try {
+      await document.save();
+    } catch {
+      // VS Code reports save failures itself; there is nothing to add here.
+    }
+  }
+
+  /**
+   * Is some OTHER pane still showing this document?
+   *
+   * Both halves count: a raw source pane in any editor group (found via
+   * `visibleTextEditors`), and a ready rich view. The rich-view check is
+   * deliberately blind to WHICH view is closing - the caller that asks is
+   * either the raw pane's close handler (the rich view is the other pane) or
+   * the rich panel's dispose (that view has already been removed from
+   * `this.views`, so anything left is genuinely another one).
+   */
+  private hasOtherEditorFor(document: vscode.TextDocument): boolean {
+    const uri = document.uri.toString();
+    if (vscode.window.visibleTextEditors.some(editor => editor.document.uri.toString() === uri)) {
+      return true;
+    }
+    const views = this.views.get(docKey(document.uri));
+    return Boolean(views && [...views].some(view => view.ready));
   }
 
   // ------------------------------------------------------------------ edits
@@ -1052,6 +1124,12 @@ export class MarkdownLiveEditorProvider implements vscode.CustomTextEditorProvid
       view.sourcePaneListener?.dispose();
       view.sourcePaneListener = undefined;
       this.updateViewportWatch(document, view);
+      // The raw pane is gone, the rich view stays - same document, so nothing
+      // is lost. What still has to happen is the other direction: VS Code would
+      // otherwise ask about this document when that OTHER tab closes while it
+      // is still open here. Persist silently; the prompt stays for the last
+      // editor. See `persistIfStillShown`.
+      if (document.isDirty) void this.persistIfStillShown(document);
     });
     view.sourcePaneListener?.dispose();
     view.sourcePaneListener = listener;
@@ -1160,8 +1238,54 @@ export class MarkdownLiveEditorProvider implements vscode.CustomTextEditorProvid
    * disk, so an unflushed buffer would publish stale content.
    */
   async flush(uri: vscode.Uri): Promise<void> {
+    // Renderer-side work comes FIRST. `coordinator.flush()` waits for edits
+    // that were already SENT; a debounce timer still ticking inside the webview
+    // has not sent anything yet, so draining the queue alone would hand the
+    // caller a document that is about to change. This is the "one document, two
+    // panes" contract: before the host saves on behalf of either pane (close of
+    // one, export, VS Code's save), both halves must be quiet.
+    await this.askRendererFlush(uri);
     const coordinator = this.coordinators.get(docKey(uri));
     if (coordinator) await coordinator.flush();
+  }
+
+  /**
+   * Ask every ready view for this document to push out what it holds, then wait
+   * for the acknowledgements (bounded - a wedged renderer must not deadlock a
+   * save).
+   *
+   * The renderer owns up to 400 ms of un-sent keystrokes (its debounce), and
+   * those bytes exist nowhere else. Every host-side save decision - closing a
+   * pane, switching tabs away, export - asks for them first.
+   */
+  private askRendererFlush(uri: vscode.Uri): Promise<void> {
+    // Only VISIBLE views: a hidden webview cannot receive messages, so waiting
+    // on one would just burn the timeout. Nothing is lost by skipping it - a
+    // view that became hidden flushed its own keystrokes on `blur` /
+    // `visibilitychange` (see main.ts), so it holds nothing unsent.
+    const views = [...(this.views.get(docKey(uri)) ?? [])].filter(
+      view => view.ready && view.panel.visible
+    );
+    if (views.length === 0) return Promise.resolve();
+    return Promise.all(
+      views.map(
+        view =>
+          new Promise<void>(resolve => {
+            const requestId = createId('flush');
+            // Bounded: a wedged renderer must not deadlock a save. One second
+            // is several times the debounce, so a healthy webview always wins.
+            const timer = setTimeout(() => {
+              view.flushWaiters.delete(requestId);
+              resolve();
+            }, 1000);
+            view.flushWaiters.set(requestId, () => {
+              clearTimeout(timer);
+              resolve();
+            });
+            this.post(view, { type: 'save.flush', requestId });
+          })
+      )
+    ).then(() => undefined);
   }
 
   /** Fire real keydown events in the live webview and report the outcome. */

@@ -114,12 +114,17 @@
         "mdLive.docx.templateFolder": {
           "type": "string",
           "default": ".mdlive/templates",
-          "description": "模板库目录。相对路径以工作区根为基准。模板 = <名称>.style.json + 可选 <名称>.page/ sidecar（后者承载页眉/页脚/背景水印）。"
+          "markdownDescription": "**项目模板库**目录：只属于当前工作区，可随仓库提交给团队。相对路径以工作区根为基准。\n\n模板 = `<名称>.style.json` + 可选 `<名称>.page/` sidecar（后者承载页眉/页脚/背景水印）。\n\n新建模板时对话框会问「保存到全局还是项目」，默认**全局**；两套库的模板会一起列在导出对话框里，**同名时项目库优先**（仓库里的那份跟着文档走）；被遮住的全局同名模板会在对话框里说明。"
+        },
+        "mdLive.docx.globalTemplateFolder": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "**全局模板库**目录：所有项目共用，新建模板默认落在这里。留空（默认）= 扩展的 globalStorage 下的 `.mdlive/templates`。绝对路径照用，相对路径挂在 globalStorage 下。"
         },
         "mdLive.docx.defaultTemplate": {
           "type": "string",
           "default": "",
-          "description": "默认模板名称；导出时仍可在选择器里改。"
+          "markdownDescription": "默认模板名称；导出时仍可在选择器里改。写模板名（两套库合并后名字唯一，同名时项目库优先）。"
         },
         "mdLive.docx.toc": {
           "type": "boolean",

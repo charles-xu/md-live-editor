@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import {
   skillCandidates, findSkillScripts, validateTemplateName, listTemplates,
   buildExtractStyleArgs, buildMd2DocxArgs, parseExportReport, compareCounts, defaultOutputPath,
-  checkFurniture,
+  checkFurniture, templateKey, parseTemplateKey, mergeTemplateLibraries,
 } from '../dist/test/docxCore.js';
+import {
+  globalTemplateFolder, projectTemplateFolder, shadowedTemplateNames,
+} from '../dist/test/templateLocations.js';
 
 const HOME = '/home/u';
 
@@ -300,35 +303,80 @@ test('默认输出路径与源同名同目录', () => {
 });
 
 /**
- * 模板库落点：**绝不能落 os.tmpdir()**。
+ * 模板库落点：两套库，**绝不能落 os.tmpdir()**。
  *
- * 从前无工作区时相对路径会拼到 `%TEMP%\.mdlive\templates`：用户照文档去工作区里
- * 找找不到，而且 Windows 的 TEMP 会被清理 —— 模板连同 `.page` sidecar 一起无声
- * 消失。改成「工作区根 → globalStorage → home」逐级兜底，每一级都是持久位置。
+ * 全局库 = globalStorage（所有项目共享，新建模板默认落这里）；项目库 = 工作区
+ * 根下的配置目录（随仓库提交）。从前的相对路径会拼到 `%TEMP%\.mlive\templates`：
+ * 用户照文档去工作区里找找不到，而且 Windows 的 TEMP 会被清理 —— 模板连同
+ * `.page` sidecar 一起无声消失。现在每一级都是持久位置。
  */
-test('模板库落点：无工作区时不用 TEMP，用 globalStorage', async () => {
+test('模板库落点：全局在 globalStorage，项目在工作区，都不用 TEMP', async () => {
   const os = await import('node:os');
   const pathMod = await import('node:path');
   const src = (await import('node:fs')).readFileSync(
-    new URL('../src/extension/docxCommands.ts', import.meta.url), 'utf8',
+    new URL('../src/extension/templateLocations.ts', import.meta.url), 'utf8',
   );
-  const body = src.slice(src.indexOf('function resolveTemplateFolder'));
-  const fn = body.slice(0, body.indexOf('\n}') + 2);
-  assert.ok(!/tmpdir\(/.test(fn), '模板库落点不许再出现 tmpdir()');
+  assert.ok(!/tmpdir\(/.test(src), '模板库落点不许再出现 tmpdir()');
 
-  // 逻辑等价复刻（TS 装不进单测，逐字对照上面的源码即可）
-  const resolve = (folder, workspaceRoot, globalStorage) => {
-    if (pathMod.isAbsolute(folder)) return folder;
-    if (workspaceRoot) return pathMod.join(workspaceRoot, folder);
-    if (globalStorage) return pathMod.join(globalStorage, folder);
-    return pathMod.join(os.homedir(), folder);
-  };
   const rel = '.mdlive/templates';
-  assert.equal(resolve(rel, '/w', '/g'), pathMod.join('/w', rel), '有工作区就落工作区');
-  assert.equal(resolve(rel, undefined, '/g'), pathMod.join('/g', rel), '无工作区落 globalStorage');
-  assert.ok(!resolve(rel, undefined, '/g').includes(os.tmpdir()), '不能是 TEMP');
-  assert.ok(resolve(rel, undefined, undefined).startsWith(os.homedir()), '两条都没有时退到 home');
-  assert.equal(resolve('/abs/x', '/w', '/g'), '/abs/x', '绝对路径照用');
+  // 全局：相对路径挂在 globalStorage 下；没有 globalStorage 时退到 home。
+  assert.equal(globalTemplateFolder('/g', rel), pathMod.join('/g', rel));
+  assert.equal(globalTemplateFolder('/g', ''), pathMod.join('/g', rel), '空配置 = 默认相对目录');
+  assert.ok(globalTemplateFolder(undefined, rel).startsWith(os.homedir()), '无 globalStorage 退到 home');
+  assert.ok(!globalTemplateFolder(undefined, rel).includes(os.tmpdir()), '不能是 TEMP');
+  assert.equal(globalTemplateFolder('/g', '/abs/x'), '/abs/x', '绝对路径照用');
+
+  // 项目：相对路径挂在工作区根；没有工作区就没有项目库（不拿全局冒充）。
+  assert.equal(projectTemplateFolder(rel, '/w'), pathMod.join('/w', rel));
+  assert.equal(projectTemplateFolder(rel, undefined), null, '无工作区时项目库不存在');
+  assert.equal(projectTemplateFolder('/abs/x', undefined), '/abs/x', '绝对路径不依赖工作区');
+});
+
+/**
+ * 两套库合成一份清单：**项目优先**，同名全局模板被挡住并单独报出来。
+ *
+ * 为什么项目优先：项目库里的模板是给这个仓库写的、跟着文档一起走；机器上的
+ * 全局模板只是「没更具体的东西时」的后备。反过来（全局优先）会让仓库里提交的
+ * 模板被某个更早的全局副本悄悄盖掉 —— 导出用的就不是这份仓库的样式。
+ *
+ * 挡住不是要瞒着用户：`shadowedTemplateNames` 就是为了让对话框与管理界面
+ * 把「全局库里有同名的那份，但没在用」说出来。
+ */
+test('模板清单：项目优先，同名全局模板被挡住并单独报出', () => {
+  const mk = (scope, name) => ({ scope, name, profilePath: `/${scope}/${name}.style.json` });
+  const global = [mk('global', '公司规范'), mk('global', '极简')];
+  const project = [mk('project', '公司规范'), mk('project', '项目专用')];
+  const merged = mergeTemplateLibraries(global, project);
+  const keys = merged.map(t => `${t.scope}:${t.name}`);
+  // 同名的那一个必须是项目库的副本 —— 这是「项目优先」的全部意义。
+  assert.ok(keys.includes('project:公司规范'), `同名模板该用项目库的：${JSON.stringify(keys)}`);
+  assert.ok(!keys.includes('global:公司规范'), `全局同名模板不该出现在清单里：${JSON.stringify(keys)}`);
+  // 不同名的都还在，且菜单里按名字排开（不分成两块）。
+  assert.ok(keys.includes('global:极简'));
+  assert.ok(keys.includes('project:项目专用'));
+  assert.deepEqual(
+    merged.map(t => t.name),
+    [...merged.map(t => t.name)].sort((a, b) => a.localeCompare(b, 'zh-Hans-CN')),
+    '合并清单要按名字排序，否则下拉框像两块拼起来的'
+  );
+  assert.deepEqual(shadowedTemplateNames(global, project), ['公司规范']);
+  assert.deepEqual(shadowedTemplateNames(global, []), [], '没有项目库时没有冲突');
+  assert.deepEqual(shadowedTemplateNames([], project), [], '没有全局库时没有冲突');
+});
+
+/**
+ * 模板身份是 `scope:name`，不是名字。
+ *
+ * 这套 key 从对话框的 `<select>` 一路回到宿主读盘：只按名字找的话，两套库里的
+ * 同名模板会让「删除」删掉用户没看到的那个文件。
+ */
+test('模板身份：scope:name 能完整还原，非法 key 一律拒绝', () => {
+  const key = templateKey({ scope: 'project', name: '公司规范' });
+  assert.equal(key, 'project:公司规范');
+  assert.deepEqual(parseTemplateKey(key), { scope: 'project', name: '公司规范' });
+  for (const bad of ['公司规范', 'nope:x', ':x', 'global:', 'global:../evil', 'global:..']) {
+    assert.equal(parseTemplateKey(bad), null, `应拒绝 key ${JSON.stringify(bad)}`);
+  }
 });
 
 /**

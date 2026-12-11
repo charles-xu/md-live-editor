@@ -82,6 +82,25 @@ export interface SaveRequestMessage {
   requestId: string;
 }
 
+/**
+ * Host -> renderer: "push everything you hold out to the document now".
+ *
+ * Sent before the host saves on the renderer's behalf - closing one of the two
+ * panes (rich view / raw source), and the shared autosave that keeps those two
+ * panes from ever disagreeing. The renderer answers `save.flushed` only once
+ * the last queued edit is acknowledged, because the host saving while a
+ * debounce timer still ticks would write stale bytes.
+ */
+export interface FlushRequestMessage {
+  type: 'save.flush';
+  requestId: string;
+}
+
+export interface FlushedMessage {
+  type: 'save.flushed';
+  requestId: string;
+}
+
 export interface ImagePasteMessage {
   type: 'image.paste';
   requestId: string;
@@ -292,7 +311,10 @@ export interface SelfTestTypingResultMessage {
  * ------------------------------------------------------------------ */
 
 export interface ExportTemplateDto {
+  /** `scope:name` - unique across the two libraries; this is the select value. */
+  key: string;
   name: string;
+  scope: 'global' | 'project';
   hasFurniture: boolean;
   /** Human-readable furniture tags, e.g. ['页眉','页脚','背景']. */
   furniture: string[];
@@ -319,10 +341,21 @@ export interface ExportDialogState {
   fileName: string;
   outputPath: string;
   templates: ExportTemplateDto[];
-  /** null = 不使用模板. This is what the dialog must show as selected. */
+  /**
+   * `scope:name` of the template to pre-select, or null for 不使用模板.
+   *
+   * A bare name cannot identify a template any more: the global library (all
+   * projects) and the project library can both hold 公司规范, and picking one at
+   * random is how 删除 used to hit the wrong file.
+   */
   lastTemplate: string | null;
   numbering: NumberingChoice;
+  /** Global library - where new templates go by default. */
   templateFolder: string;
+  /** Workspace library; null when no folder is open. */
+  projectTemplateFolder: string | null;
+  /** Global templates hidden behind a project one with the same name. */
+  shadowedTemplates?: string[];
   blocked?: ExportBlocker;
   /** One-off line to show after the host changed the library (create/delete). */
   notice?: string;
@@ -348,6 +381,12 @@ export interface ExportNewTemplateDraft {
   sourcePath: string;
   /** Prefill: the file stem. The user can still rename it. */
   suggestedName: string;
+  /**
+   * Where the new template will be written. 全局 is the default (a header/footer
+   * is the same furniture in every project); 项目 keeps it in the repo so it can
+   * be committed with the team's style.
+   */
+  scope: 'global' | 'project';
   /** Why the previous 创建 attempt failed, shown next to the name field. */
   error?: string;
 }
@@ -355,7 +394,8 @@ export interface ExportNewTemplateDraft {
 export type NumberingChoice = 'auto' | 'off';
 
 export interface ExportDialogValues {
-  templateName: string | null;
+  /** `scope:name`, or null for 不使用模板. */
+  templateKey: string | null;
   numbering: NumberingChoice;
   outputPath: string;
 }
@@ -367,11 +407,17 @@ export type ExportDialogAction =
   | { action: 'newTemplate' }
   /** 新建步骤里重新挑源文件（原生文件对话框，系统级，居中显示）。 */
   | { action: 'newTemplatePick' }
-  | { action: 'newTemplateCreate'; name: string; sourcePath: string }
+  | {
+      action: 'newTemplateCreate';
+      name: string;
+      sourcePath: string;
+      scope: 'global' | 'project';
+    }
   | { action: 'newTemplateBack' }
   /** 中止正在跑的导出：杀掉子进程，不等它自己结束。 */
   | { action: 'abort' }
-  | { action: 'deleteTemplate'; name: string }
+  /** `key` is `scope:name` - the same string the select carries. */
+  | { action: 'deleteTemplate'; key: string }
   | { action: 'openSettings' };
 
 export type ExportDialogMessage = { type: 'export.dialog' } & ExportDialogAction;
@@ -447,12 +493,14 @@ export type HostToWebview =
   | ExportDialogBusyMessage
   | ExportDialogProgressMessage
   | ExportDialogResultMessage
-  | QuickFixSpellingMessage;
+  | QuickFixSpellingMessage
+  | FlushRequestMessage;
 
 export type WebviewToHost =
   | EditMessage
   | ReadyMessage
   | SaveRequestMessage
+  | FlushedMessage
   | ImagePasteMessage
   | LinkOpenMessage
   | SourceOpenMessage

@@ -23,9 +23,16 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   buildExtractStyleArgs, buildMd2DocxArgs, checkFurniture, compareCounts, defaultOutputPath,
-  findSkillScripts, listTemplates, parseExportReport, validateTemplateName,
+  findSkillScripts, listTemplates, mergeTemplateLibraries, parseExportReport, parseTemplateKey,
+  shadowedTemplateNames, templateKey, validateTemplateName,
   type ExportReport, type TemplateInfo,
 } from './docxCore';
+import {
+  globalTemplateFolder,
+  projectTemplateFolder,
+  DEFAULT_TEMPLATE_FOLDER,
+  type TemplateScope,
+} from './templateLocations';
 import { applyNumbering, numberedScratchPath, type NumberingMode } from './numbering';
 import { openWithOs } from './openExternal';
 import type {
@@ -47,7 +54,11 @@ export interface ExportDialogChannel {
 
 export interface DocxSettings {
   skillPath: string;
-  templateFolder: string;
+  /** Global library: shared by every project. New templates default here. */
+  globalTemplateFolder: string;
+  /** Workspace library; null when no folder is open. */
+  projectTemplateFolder: string | null;
+  /** Default template key (`scope:name`); the dialog can override it. */
   defaultTemplate: string;
   toc: boolean;
   /** 目录层级；`0` = 没设过 → 用模板档案里的 `toc.depth`。 */
@@ -87,10 +98,16 @@ export function readSettings(
   const cfg = vscode.workspace.getConfiguration('mdLive.docx');
   const anchor = documentUri ?? vscode.window.activeTextEditor?.document.uri;
   const base = anchor ? vscode.workspace.getWorkspaceFolder(anchor) : undefined;
-  const folder = cfg.get<string>('templateFolder', '.mdlive/templates');
+  // 两套模板库：
+  //   - 全局库（globalStorage 下）= 所有项目共享，新建模板默认落这里；
+  //   - 项目库（工作区里的 .mdlive/templates）= 跟仓库进 git，供团队共用。
+  // 旧设置 mdLive.docx.templateFolder 仍是「项目库」的目录名，保持兼容。
+  const projectFolder = cfg.get<string>('templateFolder', DEFAULT_TEMPLATE_FOLDER);
+  const globalFolder = cfg.get<string>('globalTemplateFolder', '');
   return {
     skillPath: cfg.get<string>('skillPath', ''),
-    templateFolder: resolveTemplateFolder(folder, base?.uri.fsPath, globalStorageUri?.fsPath),
+    globalTemplateFolder: globalTemplateFolder(globalStorageUri?.fsPath, globalFolder),
+    projectTemplateFolder: projectTemplateFolder(projectFolder, base?.uri.fsPath),
     defaultTemplate: cfg.get<string>('defaultTemplate', ''),
     toc: cfg.get<boolean>('toc', false),
     tocDepth: cfg.get<number>('tocDepth', 0),
@@ -115,20 +132,46 @@ export function readSettings(
 
 
 /**
- * 模板库落在哪：绝对路径照用；相对路径按「工作区根 → globalStorage → home」逐级兜底。
+ * 模板库读盘：分别列出两套库，再合成对话框看到的那一份清单。
  *
- * 为什么不落 `os.tmpdir()`：从前无工作区时就是落在 `%TEMP%\.mlive\templates` 的，
- * 结果是——用户照文档去工作区里找，找不到；而 Windows 的 TEMP 会被清理，模板连同
- * `.page` sidecar（页眉页脚背景）一起无声消失。globalStorage 是 VS Code 给扩展的
- * 持久私有目录，不属于任何工作区，也不会被系统清理。
+ * **同名时项目库优先**：项目库里的模板是给这个仓库写的，跟着文档一起走；
+ * 机器上那份全局模板只是「没更具体的东西时」的后备。合并顺序因此也是项目在前。
+ *
+ * 为什么不落 `os.tmpdir()`（见 templateLocations.ts 的长注释）：Windows 会清
+ * TEMP，模板连同 `.page` sidecar（页眉页脚背景）会一起无声消失。
  */
-function resolveTemplateFolder(folder: string, workspaceRoot: string | undefined, globalStorage: string | undefined): string {
-  if (path.isAbsolute(folder)) return folder;
-  // 有工作区：模板库就在工作区里，跟文档一起进 git（这是多数人的用法）。
-  if (workspaceRoot) return path.join(workspaceRoot, folder);
-  if (globalStorage) return path.join(globalStorage, folder);
-  // 两条都没有（理论上只在测试里）：退到 home 而不是 TEMP，同样为了不被清理。
-  return path.join(os.homedir(), folder);
+function readTemplateLibraries(settings: DocxSettings): {
+  global: TemplateInfo[];
+  project: TemplateInfo[];
+  merged: TemplateInfo[];
+  shadowed: string[];
+} {
+  const fsProbe = {
+    existsSync: (p: string) => fs.existsSync(p),
+    readdir: (p: string) => fs.readdirSync(p),
+    stat: (p: string) => fs.statSync(p),
+  };
+  const global = listTemplates(settings.globalTemplateFolder, fsProbe, 'global');
+  const project = settings.projectTemplateFolder
+    ? listTemplates(settings.projectTemplateFolder, fsProbe, 'project')
+    : [];
+  return {
+    global,
+    project,
+    merged: mergeTemplateLibraries(global, project),
+    shadowed: shadowedTemplateNames(global, project),
+  };
+}
+
+/** Backwards-compatible view: just the merged list. */
+function readTemplates(settings: DocxSettings): TemplateInfo[] {
+  return readTemplateLibraries(settings).merged;
+}
+
+/** Folder a new template is written to for the given scope. */
+function folderForScope(settings: DocxSettings, scope: TemplateScope): string | null {
+  if (scope === 'project') return settings.projectTemplateFolder;
+  return settings.globalTemplateFolder;
 }
 
 interface RunResult {
@@ -217,14 +260,6 @@ async function flushAndSave(document: vscode.TextDocument, flush: (uri: vscode.U
   }
 }
 
-function readTemplates(settings: DocxSettings): TemplateInfo[] {
-  return listTemplates(settings.templateFolder, {
-    existsSync: p => fs.existsSync(p),
-    readdir: p => fs.readdirSync(p),
-    stat: p => fs.statSync(p),
-  });
-}
-
 /**
  * Step 1 of 新建模板: the source DOCX.
  *
@@ -260,19 +295,58 @@ function suggestedTemplateName(sourceDocx: string): string {
 async function createTemplateFromSource(
   settings: DocxSettings,
   sourceDocx: string,
-  name: string
+  name: string,
+  scope: TemplateScope
 ): Promise<{ template: TemplateInfo | null; error: string }> {
   const invalid = validateTemplateName(name);
   if (invalid) return { template: null, error: invalid };
 
+  const folder = folderForScope(settings, scope);
+  if (!folder) {
+    return { template: null, error: '当前没有打开工作区，无法保存到项目模板库。请改用「全局」，或先打开一个文件夹。' };
+  }
+  // 同名模板的处理必须分两种：
+  //   - 在**另一套库**里重名：合并清单只能显示一份，而**项目库优先**，所以
+  //     写进全局库的同名模板永远轮不到 —— 等于创建一个看不见的文件，
+  //     删除时也选不到它。直接拒绝，让用户改名。
+  //   - 在**同一套库**里重名：那是覆盖，会连 `.page` sidecar 一起替换，必须问。
+  const libraries = readTemplateLibraries(settings);
+  const sameScope = (scope === 'global' ? libraries.global : libraries.project).find(
+    template => template.name === name
+  );
+  const otherScope = (scope === 'global' ? libraries.project : libraries.global).find(
+    template => template.name === name
+  );
+  // Only ONE direction is a problem: a new GLOBAL template whose name is taken
+  // by a project one would never be listed (project wins the merge), so that
+  // file would be invisible and undeletable. A new PROJECT template shadowing a
+  // global one is exactly the intended precedence, so it is allowed.
+  if (otherScope && otherScope.scope === 'project' && !sameScope) {
+    // Writing into the global library while the project one already holds the
+    // name is worse than it sounds: project wins the merge, so that global file
+    // would never be listed or exportable.
+    return {
+      template: null,
+      error: `已有项目模板「${name}」。项目库优先，写进全局库的同名模板不会被列出。请换个名字，或先删除原来那个。`,
+    };
+  }
+  if (sameScope) {
+    const confirm = await vscode.window.showWarningMessage(
+      `模板「${name}」已存在，继续会覆盖它（含页眉页脚 sidecar）。`,
+      { modal: true },
+      '覆盖'
+    );
+    if (confirm !== '覆盖') return { template: null, error: '已取消：模板未被覆盖。' };
+  }
+
   const scriptsDir = findSkillScripts(settings.skillPath, os.homedir(), { existsSync: p => fs.existsSync(p) }, settings.extensionUriFsPath)?.scriptsDir;
   if (!scriptsDir) return { template: null, error: '找不到 docx 管线脚本（resources/docx-pipeline），无法抽取模板。请重装扩展。' };
 
-  await fs.promises.mkdir(settings.templateFolder, { recursive: true });
-  const profileOut = path.join(settings.templateFolder, `${name}.style.json`);
+  await fs.promises.mkdir(folder, { recursive: true });
+  const profileOut = path.join(folder, `${name}.style.json`);
 
   const result = await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Notification, title: `正在从 DOCX 抽取模板「${name}」…` },
+    { location: vscode.ProgressLocation.Notification, title: `正在从 DOCX 抽取模板「${name}」（${scope === 'global' ? '全局' : '项目'}）…` },
     () => runScript(buildExtractStyleArgs({ scriptsDir, sourceDocx, profileOut }))
   );
 
@@ -286,7 +360,7 @@ async function createTemplateFromSource(
     };
   }
 
-  const hasFurniture = fs.existsSync(path.join(settings.templateFolder, `${name}.page`));
+  const hasFurniture = fs.existsSync(path.join(folder, `${name}.page`));
   const template = readTemplates(settings).find(item => item.name === name) ?? null;
   return {
     template,
@@ -296,25 +370,36 @@ async function createTemplateFromSource(
 
 /**
  * The standalone command (palette / right-click a .docx): no dialog is open, so
- * the name has to be asked natively. The export dialog does not use this path.
+ * the name AND the target library have to be asked natively. The export dialog
+ * does not use this path.
  */
 async function createTemplate(settings: DocxSettings): Promise<TemplateInfo | null> {
   const sourceDocx = await pickTemplateSource();
   if (!sourceDocx) return null;
+  const scopePick = await vscode.window.showQuickPick(
+    [
+      { label: '全局模板库', description: '所有项目共享，推荐', scope: 'global' as TemplateScope },
+      ...(settings.projectTemplateFolder
+        ? [{ label: '项目模板库', description: '只属于当前工作区，可随仓库提交', scope: 'project' as TemplateScope }]
+        : []),
+    ],
+    { placeHolder: '模板保存到哪？', ignoreFocusOut: true }
+  );
+  if (!scopePick) return null;
   const name = await vscode.window.showInputBox({
-    prompt: '模板名称(会成为文件名,不能含路径分隔符)',
+    prompt: `模板名称（保存到${scopePick.scope === 'global' ? '全局' : '项目'}库，会成为文件名，不能含路径分隔符）`,
     value: suggestedTemplateName(sourceDocx),
     ignoreFocusOut: true,
     validateInput: value => validateTemplateName(value),
   });
   if (!name) return null;
-  const made = await createTemplateFromSource(settings, sourceDocx, name);
+  const made = await createTemplateFromSource(settings, sourceDocx, name, scopePick.scope);
   if (!made.template) {
     void vscode.window.showErrorMessage(`Markdown Live: ${made.error}`);
     return null;
   }
   void vscode.window.showInformationMessage(
-    `模板「${made.template.name}」已创建:${made.error ? made.error : '含页眉 / 页脚 / 背景。'}`
+    `模板「${made.template.name}」已创建（${made.template.scope === 'global' ? '全局' : '项目'}）:${made.error ? made.error : '含页眉 / 页脚 / 背景。'}`
   );
   return made.template;
 }
@@ -332,12 +417,14 @@ async function deleteTemplate(settings: DocxSettings): Promise<void> {
   const picked = await vscode.window.showQuickPick(
     templates.map(template => ({
       label: template.name,
-      description: template.hasFurniture ? '含页眉 / 页脚 / 背景' : '无页眉页脚',
+      description: `${template.scope === 'global' ? '全局' : '项目'} · ${template.hasFurniture ? '含页眉 / 页脚 / 背景' : '无页眉页脚'}`,
+      detail: template.profilePath,
+      key: templateKey(template),
     })),
     { placeHolder: '要删除哪个模板?', ignoreFocusOut: true }
   );
   if (!picked) return;
-  await removeTemplate(settings, picked.label);
+  await removeTemplate(settings, picked.key);
 }
 
 interface Remembered {
@@ -481,24 +568,54 @@ export function buildDialogState(
   last: Remembered | null,
   revision = 0
 ): ExportDialogState {
-  const templates = readTemplates(settings).map(template => ({
+  const libraries = readTemplateLibraries(settings);
+  const templates = libraries.merged.map(template => ({
+    key: templateKey(template),
     name: template.name,
+    scope: template.scope,
     hasFurniture: template.hasFurniture,
     furniture: furnitureTags(template),
     profilePath: template.profilePath,
   }));
+  // 上次的模板没了就空着。按字母序抓第一个 = 静默换一套样式，
+  // 比“不使用模板”更难发现；要换由用户自己选。
+  //
+  // `templateName` 这个记忆字段是历史形状（写的是裸名字）。旧值在合并清单里
+  // 唯一匹配时照常沿用；匹配不到（模板删了）就回到「不使用模板」。
   const remembered = last?.templateName ?? settings.defaultTemplate ?? null;
+  const rememberedKey = remembered
+    ? templates.find(t => t.name === remembered || t.key === remembered)?.key ?? null
+    : null;
   return {
     fileName: path.basename(document.uri.fsPath),
     outputPath: defaultOutputPath(document.uri.fsPath),
     templates,
-    // 上次的模板没了就空着。按字母序抓第一个 = 静默换一套样式，
-    // 比“不使用模板”更难发现；要换由用户自己选。
-    lastTemplate: templates.some(t => t.name === remembered) ? remembered : null,
+    lastTemplate: rememberedKey,
     numbering: last?.numbering ?? (settings.numbering === 'off' ? 'off' : 'auto'),
-    templateFolder: settings.templateFolder,
+    templateFolder: settings.globalTemplateFolder,
+    projectTemplateFolder: settings.projectTemplateFolder,
+    shadowedTemplates: libraries.shadowed,
     revision,
   };
+}
+
+/** Resolve a `scope:name` key back to the actual template file. */
+function resolveTemplateByKey(settings: DocxSettings, key: string | null): TemplateInfo | null {
+  if (!key) return null;
+  return readTemplates(settings).find(template => templateKey(template) === key) ?? null;
+}
+
+/**
+ * Resolve whatever the memory holds - a bare name (historical shape, written by
+ * `defaultTemplate` and by exports) or a `scope:name` key - to a template.
+ */
+function resolveRememberedTemplate(settings: DocxSettings, remembered: string | null): TemplateInfo | null {
+  if (!remembered) return null;
+  return (
+    readTemplates(settings).find(
+      template => template.name === remembered || templateKey(template) === remembered
+    ) ?? null
+  );
 }
 
 /**
@@ -703,11 +820,6 @@ export function registerDocxCommands(
     return null;
   }
 
-  function resolveTemplate(settings: DocxSettings, name: string | null): TemplateInfo | null {
-    if (!name) return null;
-    return readTemplates(settings).find(template => template.name === name) ?? null;
-  }
-
   /* ------------------------------------------------------- webview dialog */
 
   async function openDialog(document: vscode.TextDocument): Promise<void> {
@@ -798,7 +910,11 @@ export function registerDocxCommands(
         }
         return;
       }
-      live.draft = { sourcePath, suggestedName: suggestedTemplateName(sourcePath) };
+      live.draft = {
+        sourcePath,
+        suggestedName: suggestedTemplateName(sourcePath),
+        scope: 'global',
+      };
       post({ type: 'export.dialog.state', state: { ...state, newTemplate: live.draft } });
       return;
     }
@@ -810,30 +926,42 @@ export function registerDocxCommands(
     }
 
     if (message.action === 'newTemplateCreate') {
-      const made = await createTemplateFromSource(settings, message.sourcePath, message.name);
+      const made = await createTemplateFromSource(
+        settings,
+        message.sourcePath,
+        message.name,
+        message.scope
+      );
       const state = buildDialogState(document, settings, remembered(), bumpRevision(key));
       if (!made.template) {
         // 留在新建步骤里报错，名字保留用户输的，不要逐回表单让人从头来过。
-        live.draft = { sourcePath: message.sourcePath, suggestedName: message.name, error: made.error };
+        live.draft = {
+          sourcePath: message.sourcePath,
+          suggestedName: message.name,
+          scope: message.scope,
+          error: made.error,
+        };
         post({ type: 'export.dialog.state', state: { ...state, newTemplate: live.draft } });
         return;
       }
       live.draft = undefined;
       // 用户刚亲手建的模板，不选上就等于“点了没反应”。这不是静默替换。
-      state.lastTemplate = made.template.name;
+      state.lastTemplate = templateKey(made.template);
       const tags = furnitureTags(made.template);
-      state.notice = `模板「${made.template.name}」已创建并选中${tags.length ? `（含${tags.join(' / ')}）` : '（未检出页眉页脚）'}。`;
+      const where = made.template.scope === 'global' ? '全局模板库' : '项目模板库';
+      state.notice = `模板「${made.template.name}」已创建到${where}并选中${tags.length ? `（含${tags.join(' / ')}）` : '（未检出页眉页脚）'}。`;
       post({ type: 'export.dialog.state', state });
       return;
     }
 
     if (message.action === 'deleteTemplate') {
-      const gone = message.name;
-      await removeTemplate(settings, message.name);
+      const gone = message.key;
+      const parsed = parseTemplateKey(gone);
+      await removeTemplate(settings, gone);
       const state = buildDialogState(document, settings, remembered(), bumpRevision(key));
-      if (!state.templates.some(t => t.name === gone)) {
+      if (parsed && !state.templates.some(t => t.key === gone)) {
         // 删了就不替他选。告知原因，由用户自己改。
-        state.notice = `模板「${gone}」已删除，已改回「不使用模板」；需要的话请手动选一个。`;
+        state.notice = `模板「${parsed.name}」已删除，已改回「不使用模板」；需要的话请手动选一个。`;
       }
       post({ type: 'export.dialog.state', state });
       return;
@@ -883,7 +1011,7 @@ export function registerDocxCommands(
         settings,
         scriptsDir,
         {
-          template: resolveTemplate(settings, values.templateName),
+          template: resolveTemplateByKey(settings, values.templateKey),
           numbering: values.numbering,
           output,
         },
@@ -902,7 +1030,12 @@ export function registerDocxCommands(
     }
     live.kill = undefined;
     liveExports.delete(key);
-    if (outcome.ok) remember({ templateName: values.templateName, numbering: values.numbering });
+    if (outcome.ok) {
+      // 记裸名字：清单里名字是唯一的（项目库优先），而裸名字在换工作区后也仍然
+      // 能匹配上全局库里的同一个模板；`scope:name` 会跟着项目库一起失效。
+      const used = resolveTemplateByKey(settings, values.templateKey);
+      remember({ templateName: used?.name ?? null, numbering: values.numbering });
+    }
     // 先收对话框，再弹通知。通知要等用户点一下才 resolve，把它放在
     // 对话框关闭之前，就是“导出后没反应”的真相。
     post({ type: 'export.dialog.busy', busy: false });
@@ -948,7 +1081,7 @@ export function registerDocxCommands(
     if (!output) return;
 
     const outcome = await performExport(document, settings, scriptsDir, {
-      template: resolveTemplate(settings, last.templateName),
+      template: resolveRememberedTemplate(settings, last.templateName),
       numbering: last.numbering,
       output,
     });
@@ -987,22 +1120,31 @@ export function registerDocxCommands(
     vscode.commands.registerCommand('mdLive.docx.createTemplate', () => createTemplate(readSettings(undefined, context.extensionUri, context.globalStorageUri))),
     vscode.commands.registerCommand('mdLive.docx.manageTemplates', async () => {
       const settings = readSettings(undefined, context.extensionUri, context.globalStorageUri);
-      const templates = readTemplates(settings);
-      type Managed = vscode.QuickPickItem & { action: 'inspect' | 'create' | 'delete' | 'default' };
+      const libraries = readTemplateLibraries(settings);
+      type Managed = vscode.QuickPickItem & { action: 'inspect' | 'create' | 'delete' | 'default'; key?: string };
       const managedItems: Managed[] = [
-        ...templates.map((template): Managed => ({
+        ...libraries.merged.map((template): Managed => ({
           label: `$(file-zip) ${template.name}`,
-          description: template.hasFurniture ? '含页眉 / 页脚 / 背景' : '无页眉页脚',
+          description: `${template.scope === 'global' ? '全局' : '项目'} · ${template.hasFurniture ? '含页眉 / 页脚 / 背景' : '无页眉页脚'}`,
           detail: template.profilePath,
           action: 'inspect',
+          key: templateKey(template),
         })),
+        ...(libraries.shadowed.length > 0
+          ? [
+              {
+                label: `$(warning) 全局库里有同名模板被项目库遮住：${libraries.shadowed.join('、')}`,
+                action: 'inspect' as const,
+              },
+            ]
+          : []),
         { label: '', kind: vscode.QuickPickItemKind.Separator, action: 'inspect' },
         { label: '$(plus) 从 DOCX 建立模板…', action: 'create' },
         { label: '$(trash) 删除模板…', action: 'delete' },
         { label: '$(gear) 设置为默认模板…', action: 'default' },
       ];
       const picked = await vscode.window.showQuickPick(managedItems, {
-        placeHolder: `模板库:${settings.templateFolder}`,
+        placeHolder: `全局库：${settings.globalTemplateFolder}`,
         ignoreFocusOut: true,
       });
       if (!picked) return;
@@ -1016,10 +1158,14 @@ export function registerDocxCommands(
       }
       if (picked.action === 'default') {
         const target = await vscode.window.showQuickPick(
-          readTemplates(settings).map(template => ({ label: template.name })),
+          readTemplates(settings).map(template => ({
+            label: template.name,
+            description: template.scope === 'global' ? '全局' : '项目',
+          })),
           { placeHolder: '选择默认模板', ignoreFocusOut: true }
         );
         if (!target) return;
+        // 写裸名字：与 `Remembered.templateName` 及对话框的记忆兼容。
         await vscode.workspace
           .getConfiguration('mdLive.docx')
           .update('defaultTemplate', target.label, vscode.ConfigurationTarget.Workspace);
@@ -1033,20 +1179,28 @@ export function registerDocxCommands(
   );
 }
 
-/** Delete one named template, for the dialog's 删除 button. */
-async function removeTemplate(settings: DocxSettings, name: string): Promise<void> {
-  const target = readTemplates(settings).find(template => template.name === name);
+/**
+ * Delete one template, addressed by its `scope:name` key.
+ *
+ * The key is what makes 删除 hit the file the user was looking at: the merged
+ * listing drops a GLOBAL template shadowed by a project one, so a name-only
+ * lookup could resolve to a file that is not even in the list.
+ */
+async function removeTemplate(settings: DocxSettings, key: string): Promise<void> {
+  const target = readTemplates(settings).find(template => templateKey(template) === key);
   if (!target) {
-    void vscode.window.showInformationMessage(`模板「${name}」已经不在了。`);
+    const parsed = parseTemplateKey(key);
+    void vscode.window.showInformationMessage(`模板「${parsed?.name ?? key}」已经不在了。`);
     return;
   }
+  const where = target.scope === 'global' ? '全局' : '项目';
   const confirm = await vscode.window.showWarningMessage(
-    `删除模板「${name}」?它的 .style.json 与 .page 目录都会移除。`,
+    `删除${where}模板「${target.name}」?它的 .style.json 与 .page 目录都会移除。`,
     { modal: true },
     '删除'
   );
   if (confirm !== '删除') return;
   await fs.promises.rm(target.profilePath, { force: true });
   if (target.pageDir) await fs.promises.rm(target.pageDir, { recursive: true, force: true });
-  void vscode.window.showInformationMessage(`模板「${name}」已删除。`);
+  void vscode.window.showInformationMessage(`模板「${target.name}」已删除。`);
 }

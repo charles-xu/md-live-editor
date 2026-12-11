@@ -14,6 +14,8 @@
  * existing workspace keeps working even after the extension update.
  */
 
+import type { TemplateScope } from './templateLocations';
+
 export interface SkillLocation {
   scriptsDir: string;
   skillDir: string;
@@ -91,6 +93,15 @@ export function validateTemplateName(name: string): string | null {
   return null;
 }
 
+/** Re-exported so callers of this module do not need a second import. */
+export {
+  mergeTemplateLibraries,
+  parseTemplateKey,
+  shadowedTemplateNames,
+  templateKey,
+  type TemplateScope,
+} from './templateLocations';
+
 export interface TemplateInfo {
   name: string;
   profilePath: string;
@@ -98,6 +109,8 @@ export interface TemplateInfo {
   pageDir: string | null;
   hasFurniture: boolean;
   mtimeMs: number;
+  /** Which library the template lives in. Two libraries can hold the same name. */
+  scope: TemplateScope;
 }
 
 /**
@@ -107,7 +120,8 @@ export interface TemplateInfo {
  */
 export function listTemplates(
   folder: string,
-  fs: FsProbe & { readdir: (p: string) => string[]; stat: (p: string) => { mtimeMs: number } }
+  fs: FsProbe & { readdir: (p: string) => string[]; stat: (p: string) => { mtimeMs: number } },
+  scope: TemplateScope = 'project'
 ): TemplateInfo[] {
   if (!fs.existsSync(folder)) return [];
   const entries = fs.readdir(folder);
@@ -126,6 +140,7 @@ export function listTemplates(
       pageDir: hasPage ? pageDir : null,
       hasFurniture: hasPage,
       mtimeMs: fs.stat(profilePath).mtimeMs,
+      scope,
     });
   }
 

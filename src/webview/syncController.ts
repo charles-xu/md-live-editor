@@ -27,6 +27,18 @@ export class DocumentSyncController {
   private applyingFromHost = false;
   private saveRequested = false;
   private retries = 0;
+  /**
+   * Callbacks waiting for "nothing of ours is in flight any more".
+   *
+   * The host asks us to flush before IT saves (Ctrl+S in the raw source pane,
+   * closing that pane, VS Code's own save prompt). The host then drains its
+   * edit queue - but the queue only ever sees edits that were actually SENT, so
+   * answering "done" while a debounce timer is still ticking would make it save
+   * stale bytes. These callbacks fire exactly when `pending`, `timer` and
+   * `dirtyWhilePending` are all clear - the same condition that lets a
+   * renderer-side Ctrl+S go through.
+   */
+  private idleWaiters: Array<() => void> = [];
 
   constructor(
     private readonly viewGeneration: string,
@@ -64,10 +76,40 @@ export class DocumentSyncController {
     this.settle();
   }
 
+  /**
+   * The host is about to save this document (or close the raw pane it owns).
+   * Push everything we hold out NOW and call back only once it is all
+   * acknowledged, so the bytes the host writes are the bytes on screen.
+   *
+   * Unlike `requestSave` this does not go through VS Code's save command - it
+   * only guarantees the TextDocument is current. The host saves.
+   */
+  flushForHost(done: () => void): void {
+    if (!this.pending && this.timer === undefined && !this.dirtyWhilePending) {
+      done();
+      return;
+    }
+    this.idleWaiters.push(done);
+    this.cancelTimer();
+    // With nothing in flight we serialize the CURRENT document right here, which
+    // supersedes the pending "something changed" marker; leaving it set would
+    // make `settle` send a second, identical edit and the host's save would
+    // wait through an extra round trip for nothing. With an edit already in
+    // flight the marker must stay: it is what tells `settle` the sent content
+    // is stale and a fresh serialization has to follow before we answer.
+    if (!this.pending) this.dirtyWhilePending = false;
+    this.flush('save-policy');
+  }
+
   flush(reason: EditReason): void {
     this.cancelTimer();
     if (this.pending) {
-      if (reason === 'save-policy') this.dirtyWhilePending = true;
+      // Something is already in flight. Its content was serialized from the
+      // document as it was when it was sent; if the document changed since,
+      // `markDirty` already set `dirtyWhilePending`, and `settle` will send a
+      // second edit before releasing a save. Setting it here too would make
+      // Ctrl+S (and every host flush) send a redundant identical document -
+      // and, worse, an extra round trip the user waits through.
       return;
     }
     const content = this.serialize();
@@ -95,6 +137,9 @@ export class DocumentSyncController {
       this.retries += 1;
       if (this.retries > 2) {
         this.saveRequested = false;
+        // Nothing of ours will reach the document: answer the host's flush
+        // instead of leaving it waiting forever for an edit that was refused.
+        this.releaseIdleWaiters();
         this.onOutOfSync('The editor could not write its changes back to the document.');
         return;
       }
@@ -122,6 +167,22 @@ export class DocumentSyncController {
       this.saveRequested = false;
       this.onSaveReady();
     }
+    this.releaseIdleWaiters();
+  }
+
+  /** Fire everyone waiting on "our pipeline is empty", once. */
+  private releaseIdleWaiters(): number {
+    if (this.idleWaiters.length === 0) return 0;
+    const waiters = this.idleWaiters;
+    this.idleWaiters = [];
+    for (const waiter of waiters) {
+      try {
+        waiter();
+      } catch {
+        // A host callback failing must not break the sync loop.
+      }
+    }
+    return waiters.length;
   }
 
   /**

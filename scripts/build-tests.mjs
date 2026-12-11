@@ -31,6 +31,7 @@ const builds = [
   { ...shared, entryPoints: ['src/webview/anchoredPrompt.ts'], outfile: 'dist/test/anchoredPrompt.js' },
   { ...shared, entryPoints: ['src/webview/exportDialog.ts'], outfile: 'dist/test/exportDialog.js' },
   { ...shared, entryPoints: ['src/extension/docxCore.ts'], outfile: 'dist/test/docxCore.js' },
+  { ...shared, entryPoints: ['src/extension/templateLocations.ts'], outfile: 'dist/test/templateLocations.js' },
   { ...shared, entryPoints: ['src/extension/openExternal.ts'], outfile: 'dist/test/openExternal.js' },
   { ...shared, entryPoints: ['src/webview/extensions/footnotes.ts'], outfile: 'dist/test/footnotes.js' },
   { ...shared, entryPoints: ['src/extension/numbering.ts'], outfile: 'dist/test/numbering.js' },
@@ -49,6 +50,7 @@ const builds = [
   { ...shared, entryPoints: ['src/webview/searchIndex.ts'], outfile: 'dist/test/searchIndex.js' },
   { ...shared, entryPoints: ['src/webview/sourceIndent.ts'], outfile: 'dist/test/sourceIndent.js' },
   { ...shared, entryPoints: ['src/webview/searchPanel.ts'], outfile: 'dist/test/searchPanel.js' },
+  { ...shared, entryPoints: ['src/webview/syncController.ts'], outfile: 'dist/test/syncController.js' },
 ];
 
 for (const build of builds) {

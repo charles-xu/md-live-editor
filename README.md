@@ -306,9 +306,12 @@ Markdown Live Editor **不抢默认编辑器**：`.md` 文件默认仍用 VS Cod
 ### 5.5 模板库
 
 - 模板 = `<名称>.style.json`（版式档案：字体、样式、页边距）+ 可选 `<名称>.page` 目录（页眉/页脚/背景水印）。
-- **从 Word 建立模板**：右键任意 `.docx` → **Markdown Live: 新建 Word 模板（从 .docx 抽取）**，会把该文档的样式与页眉页脚抽成模板。
+- **从 Word 建立模板**：右键任意 `.docx` → **Markdown Live: 新建 Word 模板（从 .docx 抽取）**，会把该文档的样式与页眉页脚抽成模板。新建时对话框会问**保存到全局还是项目**，默认全局。
 - **`Markdown Live: Word 模板库（设为默认 / 删除）`** 命令可以管理模板。
-- 模板库位置：默认工作区 `.mdlive/templates`，可在设置 `mdLive.docx.templateFolder` 修改。
+- **两套模板库**：
+  - **全局库**（默认）= 扩展 globalStorage 下的 `.mdlive/templates`，所有项目共用；设置 `mdLive.docx.globalTemplateFolder` 可改。
+  - **项目库**（默认）= 工作区里的 `.mdlive/templates`，随仓库提交给团队；设置 `mdLive.docx.templateFolder` 可改。
+  - 两套库的模板一起列在导出对话框里。**同名时项目库优先**（仓库里那份跟着文档走），被遮住的全局同名模板会在对话框里注明。
 
 ### 5.6 Mermaid 图与编号
 
@@ -346,8 +349,9 @@ Markdown Live Editor **不抢默认编辑器**：`.md` 文件默认仍用 VS Cod
 | `mdLive.paragraphSpacing` | `0` | 段落之间的间距（em，按字号算）；`0` 用默认 `0.7`。列表内、引用内的段落同样生效 |
 | `mdLive.markdownLanguages` | `["markdown"]` | 允许富文本打开的语言 ID |
 | `mdLive.docx.skillPath` | 空 | 自定义 docx 脚本目录（默认用扩展自带管线） |
-| `mdLive.docx.templateFolder` | `.mdlive/templates` | 模板库位置。相对路径以工作区根为基准；**无工作区时**落在扩展的 globalStorage（不再是系统 TEMP——那里会被清理） |
-| `mdLive.docx.defaultTemplate` | 空 | 默认模板（导出时仍可改） |
+| `mdLive.docx.globalTemplateFolder` | 空 | **全局模板库**位置，所有项目共用，新建模板默认落这里。留空 = 扩展 globalStorage 下的 `.mdlive/templates`；绝对路径照用，相对路径挂在 globalStorage 下 |
+| `mdLive.docx.templateFolder` | `.mdlive/templates` | **项目模板库**位置，随仓库提交给团队。相对路径以工作区根为基准；**无工作区时项目库不存在**（不会拿全局库冒充） |
+| `mdLive.docx.defaultTemplate` | 空 | 默认模板**名字**（导出时仍可改）。两套库合并后名字唯一，同名时项目库优先 |
 | `mdLive.docx.toc` | `false` | 生成 Word 目录域（Word 打开时按提示更新）；默认关——Word 导航窗格已能跳转 |
 | `mdLive.docx.tocDepth` | `0` | 目录包含的标题层级（1–6）。**`0` = 没设过 → 用模板档案里的 `toc.depth`**（都没有则 3） |
 | `mdLive.docx.numbering` | `ask` | 章节编号：每次问 / 总是加 / 从不 |
