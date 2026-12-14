@@ -80,7 +80,7 @@ Markdown Live Editor **不抢默认编辑器**：`.md` 文件默认仍用 VS Cod
 
 ## 3. 快捷键
 
-以下与 **Typora** 的 Windows/Linux 键位对齐，macOS 上 `Ctrl` 即 `⌘`。开关：设置里的 `mdLive.typoraShortcuts`（默认开；关掉则回到 VS Code / 编辑器默认键位）。
+以下与 **Typora** 的 Windows/Linux 键位对齐，macOS 上 `Ctrl` 即 `⌘`。这是本扩展唯一的一套键位，没有开关也没有第二种方案。
 
 ### 格式
 
@@ -339,10 +339,9 @@ Markdown Live Editor **不抢默认编辑器**：`.md` 文件默认仍用 VS Cod
 |---|---|---|
 | `mdLive.imageFolder` | `assets` | 图片落盘目录，相对当前 md；`${projectRoot}/assets` 锚到工作区根 |
 | `mdLive.blankLines` | `preserve` | `preserve`=绝不重排你没编辑过的空行；`normalize`=保存时压成单一空行 |
-| `mdLive.mermaid.theme` | `redux-color` | Mermaid 主题（与已验证基线一致） |
-| `mdLive.mermaid.look` | `neo` | Mermaid 风格（classic/neo/neobrutalism/redux） |
+| `mdLive.mermaid.theme` | `redux-color` | Mermaid 主题。枚举即 mermaid 认识的主题名；写错会静默回落到默认 |
+| `mdLive.mermaid.look` | `neo` | Mermaid 节点外观：`classic` / `handDrawn` / `neo`（mermaid 只认这三个） |
 | `mdLive.minimalEditThreshold` | `32768` | 达到此字符数的大文件改用「最小单区间替换」写回，更快更稳 |
-| `mdLive.typoraShortcuts` | `true` | 是否启用 Typora 风格快捷键 |
 | `mdLive.fontFamily` | 空 | 编辑区字体族；留空跟随 VS Code 的 editor.fontFamily |
 | `mdLive.fontSize` | `0` | 编辑区字号（px）；`0` 跟随 VS Code 的 editor.fontSize |
 | `mdLive.lineHeight` | `0` | 编辑区行距倍数；`0` 用默认 `1.7` |
@@ -354,7 +353,7 @@ Markdown Live Editor **不抢默认编辑器**：`.md` 文件默认仍用 VS Cod
 | `mdLive.docx.defaultTemplate` | 空 | 默认模板**名字**（导出时仍可改）。两套库合并后名字唯一，同名时项目库优先 |
 | `mdLive.docx.toc` | `false` | 生成 Word 目录域（Word 打开时按提示更新）；默认关——Word 导航窗格已能跳转 |
 | `mdLive.docx.tocDepth` | `0` | 目录包含的标题层级（1–6）。**`0` = 没设过 → 用模板档案里的 `toc.depth`**（都没有则 3） |
-| `mdLive.docx.numbering` | `ask` | 章节编号：每次问 / 总是加 / 从不 |
+| `mdLive.docx.numbering` | `auto` | 导出对话框里「章节自动编码」的**默认勾选状态**：`auto` / `off`（旧的 `ask` 已删，它和 `auto` 行为一样） |
 | `mdLive.docx.bodyFontEastAsia` | 空 | 正文中文字体；**覆盖**模板（见 §5.4） |
 | `mdLive.docx.bodyFontLatin` | 空 | 正文西文字体；覆盖模板 |
 | `mdLive.docx.headingFontEastAsia` | 空 | 标题中文字体；覆盖模板 |

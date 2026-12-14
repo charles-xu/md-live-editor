@@ -84,8 +84,11 @@ export interface DocxSettings {
   headingFontEastAsia: string;
   /** 正文字号（半磅）：21=五号、24=小四；0 = 不覆盖。 */
   bodySizeHalfPt: number;
-  /** off = never add numbers; auto = always add; ask = prompt on every export. */
-  numbering: 'off' | 'auto' | 'ask';
+  /**
+   * Default check state of the dialog's 章节自动编码 box. There is no `ask`
+   * value: it had no implementation and behaved exactly like `auto`.
+   */
+  numbering: 'off' | 'auto';
   /** The extension install location; the bundled docx pipeline lives under it. */
   extensionUriFsPath: string;
 }
@@ -125,7 +128,7 @@ export function readSettings(
     bodyFontLatin: cfg.get<string>('bodyFontLatin', ''),
     headingFontEastAsia: cfg.get<string>('headingFontEastAsia', ''),
     bodySizeHalfPt: cfg.get<number>('bodySizeHalfPt', 0),
-    numbering: cfg.get<DocxSettings['numbering']>('numbering', 'ask'),
+    numbering: cfg.get<DocxSettings['numbering']>('numbering', 'auto'),
     extensionUriFsPath: extensionUri?.fsPath ?? '',
   };
 }

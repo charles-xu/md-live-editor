@@ -27,7 +27,7 @@ const content = [
 
 const options = {
   blankLines: 'preserve', imageFolder: 'assets', mermaidTheme: 'redux-color', mermaidLook: 'neo',
-  typoraShortcuts: true, fontFamily: '', fontSize: 0, lineHeight: 0, paragraphSpacing: 0,
+  fontFamily: '', fontSize: 0, lineHeight: 0, paragraphSpacing: 0,
   spellWords: [], spellFlag: [], minimalEditThreshold: 32768,
 };
 

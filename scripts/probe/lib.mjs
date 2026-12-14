@@ -152,7 +152,6 @@ export function webviewPage({ content, tmp }) {
     imageFolder: 'assets',
     mermaidTheme: 'redux-color',
     mermaidLook: 'neo',
-    typoraShortcuts: true,
     fontFamily: '',
     fontSize: 0,
     lineHeight: 0,

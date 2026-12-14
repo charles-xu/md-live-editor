@@ -77,7 +77,6 @@ const options = {
   imageFolder: 'assets',
   mermaidTheme: 'redux-color',
   mermaidLook: 'neo',
-  typoraShortcuts: true,
   fontFamily: '',
   fontSize: 0,
   lineHeight: 0,

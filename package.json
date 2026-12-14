@@ -2,7 +2,7 @@
   "name": "md-live-editor",
   "displayName": "Markdown Live Editor",
   "description": "WYSIWYG Markdown editing in VS Code, without rewriting the parts of your file you did not touch.",
-  "version": "0.9.5",
+  "version": "0.9.6",
   "private": true,
   "license": "MIT",
   "icon": "icon/icon-256.png",
@@ -141,12 +141,11 @@
         "mdLive.docx.numbering": {
           "type": "string",
           "enum": [
-            "ask",
             "auto",
             "off"
           ],
-          "default": "ask",
-          "description": "导出 Word 时是否添加章节号（1 / 1.1 / 1.1.1）。ask=每次导出前问；auto=总是添加；off=从不。编号只写进导出的临时副本，不改你的 .md。已带编号的标题不会被重复加号。"
+          "default": "auto",
+          "markdownDescription": "章节号（1 / 1.1 / 1.1.1）的**默认勾选状态**。导出对话框里那一个「章节自动编码」复选框每次都能改，这里只决定它**打开时**是勾着还是没勾。\n\n编号只写进导出的临时副本，不改你的 .md；已带编号的标题不会被重复加号。\n\n（从前的 `ask` 值已移除：它没有对应实现，行为与 `auto` 完全相同。）"
         },
         "mdLive.docx.page": {
           "type": "string",
@@ -206,28 +205,36 @@
         },
         "mdLive.mermaid.theme": {
           "type": "string",
+          "enum": [
+            "base",
+            "dark",
+            "default",
+            "forest",
+            "neutral",
+            "neo",
+            "neo-dark",
+            "redux",
+            "redux-dark",
+            "redux-color",
+            "redux-dark-color"
+          ],
           "default": "redux-color",
-          "description": "Mermaid initialize theme. Baseline validated on this machine: redux-color + look:neo."
+          "markdownDescription": "Mermaid 主题。默认 `redux-color` 是与本机已验证基线一致的观感（纯黑 2px 连线、白底深色描边）。\n\n枚举就是 mermaid 自己认识的主题名：写错或写个它不认识的，mermaid 会**静默回退到默认主题**而不报错，所以这里收成枚举。"
         },
         "mdLive.mermaid.look": {
           "type": "string",
           "enum": [
             "classic",
-            "neo",
-            "neobrutalism",
-            "redux"
+            "handDrawn",
+            "neo"
           ],
-          "default": "neo"
+          "default": "neo",
+          "markdownDescription": "Mermaid 节点外观。**只有 mermaid 自己的三个值**：\n\n- `classic` — 直角矩形、传统观感；\n- `neo`（默认）— 圆角卡片、留白更大；\n- `handDrawn` — 手绘线条（rough.js）。\n\n从前的枚举里列着 `neobrutalism` 与 `redux`，但 mermaid 12 的 `LOOKS` 集合里没有这两个值 —— 选了会被**静默忽略**、回落到默认，看起来像「设置没生效」。已按 mermaid 的真实取值改正，并补上真正存在的 `handDrawn`。"
         },
         "mdLive.minimalEditThreshold": {
           "type": "number",
           "default": 32768,
           "description": "Documents at or above this many characters are written back as one minimal range instead of a whole-document replace."
-        },
-        "mdLive.typoraShortcuts": {
-          "type": "boolean",
-          "default": true,
-          "description": "按 Typora 的键位重映射快捷键（Ctrl+1~6 标题、Ctrl+Shift+Q 引用等）。关掉则回到 TipTap 默认与 VS Code 键位。"
         },
         "mdLive.fontFamily": {
           "type": "string",
@@ -374,7 +381,7 @@
     "test:integration": "node scripts/build-spell.mjs && node esbuild.mjs && node test/integration/runTest.mjs",
     "pretest": "node scripts/build-spell.mjs && node scripts/build-tests.mjs",
     "package": "node esbuild.mjs --minify && node node_modules/@vscode/vsce/vsce package --allow-missing-repository --no-dependencies --readme-path README.md --baseContentUrl https://github.com/charles-xu/md-live-editor/blob/master --baseImagesUrl https://github.com/charles-xu/md-live-editor/raw/master",
-    "install:vsix": "npm run package && code --install-extension md-live-editor-0.9.5.vsix"
+    "install:vsix": "npm run package && code --install-extension md-live-editor-0.9.6.vsix"
   },
   "dependencies": {
     "@tiptap/core": "3.35.0",

@@ -18,7 +18,6 @@ for (const [k, v] of Object.entries(g)) {
 // 必须用 createEditor（生产装配，带 editorProps.handleKeyDown）。
 // 用 roundtripHarness 的裸 new Editor() 会绕开整个快捷键层——上次 mermaid 就是这么骗过我的。
 const { createEditor } = await import('../dist/test/realEditor.js');
-const { TYPORA_BINDINGS, keyName, NEVER_HANDLED } = await import('../dist/test/shortcuts.js');
 
 const hostCalls = [];
 const host = {
@@ -39,7 +38,6 @@ function open(content) {
     host,
     toggleFocusMode: () => modes.push('focus'),
     toggleTypewriterMode: () => modes.push('typewriter'),
-    typoraShortcuts: true,
   });
   // 忘了灌内容的话测到的是空文档 —— 上一版就是这样假失败的。
   if (content !== undefined) {
@@ -226,34 +224,75 @@ test('表格内的 Ctrl+Enter 加行，表格外不劫持', () => {
   assert.ok(!/\|/.test(outside.markdown), '表格外不应插入表格');
 });
 
+/**
+ * 放行名单的**行为**才是真的：这些键不在绑定表里，所以根本没被消费，自然回到
+ * VS Code。从前还维护一个 `NEVER_HANDLED` 集合，但它与绑定表**没有一个键重合**
+ * （表里没有 Ctrl+P / Ctrl+W / F1），所以那个集合永远不可能生效 —— 已删除。
+ * 断言留在行为层：按下去不被 preventDefault。
+ */
 test('命令面板等必须留给 VS Code', () => {
-  for (const chord of ['Ctrl+Shift+P', 'Ctrl+P', 'Ctrl+W', 'Ctrl+,']) {
-    const name = keyName({
-      key: chord.split('+').pop(),
-      ctrlKey: true,
-      metaKey: false,
-      shiftKey: chord.split('+').includes('Shift'),
-      altKey: false,
-    });
-    assert.ok(NEVER_HANDLED.has(name), `${chord} 归一化成 ${name}，应留在放行名单里`);
+  for (const chord of ['Ctrl+Shift+P', 'Ctrl+P', 'Ctrl+W', 'Ctrl+,', 'F1']) {
     const { prevented } = run(chord, '示例文本', false);
     assert.equal(prevented, false, `${chord} 不应被扩展消费`);
   }
 });
 
-test('关掉 typoraShortcuts 后回到 TipTap 默认', () => {
-  const el = document.createElement('div');
-  document.body.appendChild(el);
-  const editor = createEditor(el, { mermaidTheme: 'default', mermaidLook: 'classic' }, {
-    onDocumentChanged: () => {},
-    onLinkClick: () => {},
-    host,
-    typoraShortcuts: false,
-  });
-  editor.commands.setContent('示例文本', { contentType: 'markdown', emitUpdate: false });
-  editor.commands.selectAll();
-  press(editor, 'Ctrl+Shift+Q');
-  const markdown = editor.getMarkdown();
-  editor.destroy();
-  assert.ok(!markdown.startsWith('> '), `关闭后仍被 Typora 键位劫持: ${markdown}`);
+/**
+ * 回归：表格列左移 / 右移曾经是**静默空操作**。
+ *
+ * `selectCell` 用 `cellPos + 1` 建 CellSelection，那是单元格**内部**的位置：
+ * `CellSelection` 的构造要 `node(-1)` 拿表，而解析到单元格内部后 `node(-1)`
+ * 变成 `tableRow`，`TableMap.get` 抛 "Not a table node: tableRow"。
+ * `dispatchShortcut` 的 `catch` 把它记成「已消费」—— 于是按键被吃掉、表格一个字
+ * 没变，正是本仓库反复出现的「按了没反应」。位置必须是**行级**的 `cellPos`。
+ */
+test('Alt+← / Alt+→ 真的换列（位置是行级，不是格内）', () => {
+  const open3 = () => open('| a | b | c |\n|---|---|---|\n| 1 | 2 | 3 |\n');
+  const caretIn = (editor, text) => {
+    let pos = -1;
+    editor.state.doc.descendants((node, nodePos) => {
+      if (pos < 0 && node.isText && node.text === text) pos = nodePos;
+      return true;
+    });
+    if (pos < 0) throw new Error(`前置条件：找不到单元格 ${text}`);
+    editor.commands.setTextSelection(pos + 1);
+  };
+
+  const right = open3();
+  caretIn(right, 'a');
+  const rightEvent = press(right, 'Alt+ArrowRight');
+  const afterRight = right.getMarkdown();
+  right.destroy();
+  assert.equal(rightEvent.defaultPrevented, true, 'Alt+→ 必须被认领');
+  assert.match(afterRight, /\| b\s+\| a\s+\| c\s+\|/, `Alt+→ 没换列：${JSON.stringify(afterRight)}`);
+
+  const left = open3();
+  caretIn(left, 'b');
+  const leftEvent = press(left, 'Alt+ArrowLeft');
+  const afterLeft = left.getMarkdown();
+  left.destroy();
+  assert.equal(leftEvent.defaultPrevented, true, 'Alt+← 必须被认领');
+  assert.match(afterLeft, /\| b\s+\| a\s+\| c\s+\|/, `Alt+← 没换列：${JSON.stringify(afterLeft)}`);
+});
+
+/**
+ * 回归：`dispatchShortcut` 把「绑定拒绝了」和「绑定执行了」混为一谈。
+ *
+ * `Ctrl+Enter` 在表格外必须**留给编辑器**（那里它是硬换行）。旧实现先
+ * `preventDefault()` 再跑绑定，绑定返回 false 时按键已经被吃掉 —— 换行不会发生，
+ * 用户看到的是「按了 Ctrl+Enter 什么都没发生」。现在的判据是：绑定返回 false
+ * = 这个键不归我们管，一律不 preventDefault。
+ */
+test('绑定拒绝执行时要把按键还给编辑器，而不是吃掉它', () => {
+  // Ctrl+Enter 在表格外：本扩展的绑定拒绝执行（表格外的 Ctrl+Enter 不是它的），
+  // 于是不 preventDefault；随后编辑器自己的 Mod-Enter 把它当硬换行处理。
+  // 旧实现先 preventDefault 再跑绑定，这一下就把硬换行吃掉了。
+  const hardBreak = run('Ctrl+Enter', '示例文本', false);
+  // A hard break serializes as a backslash-newline or two trailing spaces.
+  assert.match(hardBreak.markdown, /\n/, `Ctrl+Enter 应在编辑器里留下硬换行：${JSON.stringify(hardBreak.markdown)}`);
+
+  // Ctrl+- 不在标题里：绑定拒绝，编辑器也没有对应命令 —— 按键必须原样放行。
+  const declined = run('Ctrl+-', '段落文字', false);
+  assert.equal(declined.prevented, false, '绑定拒绝时不该 preventDefault');
+  assert.equal(declined.markdown, '段落文字');
 });

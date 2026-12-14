@@ -1485,7 +1485,6 @@ export class MarkdownLiveEditorProvider implements vscode.CustomTextEditorProvid
       imageFolder: cfg.get<string>('imageFolder', 'assets'),
       mermaidTheme: cfg.get<string>('mermaid.theme', 'redux-color'),
       mermaidLook: cfg.get<EditorOptions['mermaidLook']>('mermaid.look', 'neo'),
-      typoraShortcuts: cfg.get<boolean>('typoraShortcuts', true),
       fontFamily: cfg.get<string>('fontFamily', ''),
       fontSize: cfg.get<number>('fontSize', 0),
       lineHeight: cfg.get<number>('lineHeight', 0),

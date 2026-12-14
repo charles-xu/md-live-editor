@@ -25,7 +25,13 @@ import {
 
 export interface MermaidRenderOptions {
   theme: string;
-  look: 'classic' | 'neo' | 'neobrutalism' | 'redux';
+  /**
+   * Mermaid 12's `LOOKS` set, nothing else. `neobrutalism` / `redux` used to be
+   * listed here and in the setting's enum - mermaid validates `look` against
+   * that set and silently ignores anything else, so both values rendered
+   * exactly like the default and the setting looked broken.
+   */
+  look: 'classic' | 'handDrawn' | 'neo';
 }
 
 let configured: string = '';

@@ -210,9 +210,6 @@ export class DocumentSyncController {
     return this.applyingFromHost;
   }
 
-  hasPendingEdit(): boolean {
-    return this.pending !== null;
-  }
 
   /** Teardown: content must leave even though the panel may die mid-flight. */
   pendingForTeardown(): { content: string; localRevision: number; baseDocumentVersion: number } | null {

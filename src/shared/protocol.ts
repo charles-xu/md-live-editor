@@ -35,9 +35,7 @@ export interface EditorOptions {
   blankLines: 'preserve' | 'normalize';
   imageFolder: string;
   mermaidTheme: string;
-  mermaidLook: 'classic' | 'neo' | 'neobrutalism' | 'redux';
-  /** Typora key bindings on or off. */
-  typoraShortcuts: boolean;
+  mermaidLook: 'classic' | 'handDrawn' | 'neo';
   /** 编辑区字体族（空 = 跟随 VS Code editor.font-family）。 */
   fontFamily: string;
   /** 编辑区字号 px（0 = 跟随 VS Code editor.font-size）。 */

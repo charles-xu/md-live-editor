@@ -12,14 +12,16 @@
  *
  * The webview is a keybinding island: VS Code's keybinding service does not see
  * keys typed inside the iframe, so nothing here is inherited and everything we
- * want must be implemented. `NEVER_HANDLED` keeps the handful of chords that
- * must still reach the workbench.
+ * want must be implemented. A key that is NOT in the table below is simply not
+ * consumed, which is what lets Ctrl+P / Ctrl+W / F1 reach the workbench - no
+ * allow-list is needed for that, and the one that used to live here
+ * (`NEVER_HANDLED`) had no key in common with the table, so it could never fire.
  */
 import type { Editor } from '@tiptap/core';
 import type { Node as PMNode } from '@tiptap/pm/model';
 import { TextSelection } from '@tiptap/pm/state';
 import { blockRange, sentenceRange, wordRange, covers, type Range } from './selection';
-import { CellSelection, moveTableColumn, selectedRect, selectionCell } from '@tiptap/pm/tables';
+import { CellSelection, moveTableColumn, selectedRect } from '@tiptap/pm/tables';
 import { toggleCodeBlockSelection } from './codeBlockToggle';
 
 export interface HostBridge {
@@ -90,21 +92,6 @@ export function keyName(event: KeyboardEvent): string {
   return parts.join('+');
 }
 
-/** Keys that must reach the workbench no matter what. */
-export const NEVER_HANDLED = new Set([
-  'Mod+Shift+P', // command palette
-  'Mod+P', // quick open
-  'Mod+W', // close editor
-  'Mod+Shift+W', // close folder
-  'Mod+N', // new window
-  'Mod+Shift+N',
-  'Mod+Tab', // editor switching
-  'Mod+,', // settings
-  'Mod+Shift+E', // explorer
-  'Mod+Shift+F', // search
-  'F1', // help
-]);
-
 export interface Binding {
   keys: string;
   label: string;
@@ -153,9 +140,14 @@ function selectCell(editor: Editor): boolean {
   }
   if (cellDepth < 0) return false;
   const cellPos = $from.before(cellDepth);
-  const cell = state.doc.nodeAt(cellPos);
-  if (!cell) return false;
-  const selection = CellSelection.create(state.doc, cellPos + 1, cellPos + cell.nodeSize - 1);
+  // The position is ROW-LEVEL: `cellPos` is the gap just before the cell, so
+  // `doc.resolve(cellPos).parent` is the tableRow and `nodeAfter` is the cell -
+  // exactly what `CellSelection` expects (it calls `node(-1)` to find the
+  // table). Passing `cellPos + 1` resolves INSIDE the cell, so `node(-1)` is
+  // the tableRow and `TableMap.get` throws "Not a table node: tableRow".
+  // `dispatchShortcut` catches that and reports the key as consumed, which made
+  // Alt+←/→ a silent no-op. Measured: row-level → columns actually swap.
+  const selection = CellSelection.create(state.doc, cellPos);
   if (!selection) return false;
   editor.view.dispatch(state.tr.setSelection(selection));
   return true;
@@ -167,18 +159,15 @@ function moveColumnUnderCaret(editor: Editor, direction: -1 | 1): boolean {
   if (!(editor.state.selection instanceof CellSelection) && !selectCell(editor)) return false;
 
   const state = editor.state;
+  // `selectedRect` already knows which column the selection starts in. Deriving
+  // the index by walking nodes instead (the old code did) walked the WRONG
+  // parent: `selectionCell` returns the resolved position AT THE ROW depth, so
+  // `node(depth)` is the tableRow and `node(depth - 1)` the table - the scan
+  // then matched the row among the table's children and always produced 0.
+  // Right-move looked fine (it moved column 0) while left-move from column B
+  // computed to = -1 and quietly declined: "Alt+← does nothing".
   const rect = selectedRect(state);
-  const $cell = selectionCell(state);
-  const row = $cell.node($cell.depth - 1);
-  const cell = $cell.node($cell.depth);
-  // ProseMirror's Node has no indexOf in these typings; count the children.
-  let from = -1;
-  let index = 0;
-  row.forEach(child => {
-    if (child === cell && from < 0) from = index;
-    index += 1;
-  });
-  if (from < 0) return false;
+  const from = rect.left;
   const to = from + direction;
   if (to < 0 || to >= rect.map.width) return false;
   return moveTableColumn({ from, to })(state, editor.view.dispatch, editor.view);
@@ -584,7 +573,6 @@ export const TYPORA_BINDINGS: Binding[] = [
 const BY_KEY = new Map<string, Binding>(TYPORA_BINDINGS.map(binding => [binding.keys, binding]));
 
 export function lookupBinding(name: string): Binding | undefined {
-  if (NEVER_HANDLED.has(name)) return undefined;
   return BY_KEY.get(name);
 }
 
@@ -592,17 +580,28 @@ export function lookupBinding(name: string): Binding | undefined {
  * Returns true when the key was consumed. Unmatched keys fall through to
  * ProseMirror's own plugins - notably Ctrl+Z / Ctrl+Y, which must stay with
  * ProseMirror's history keymap.
+ *
+ * Consume ONLY when the binding says it acted. The old order was
+ * `preventDefault()` first, run second: a binding that declines (Ctrl+Enter
+ * outside a table, Ctrl+- outside a heading, Ctrl+] outside a list - all of
+ * which are real keys elsewhere) still had its key swallowed, and
+ * `dispatchShortcut` returned false so nothing downstream knew. Running first
+ * and preventing only on success keeps "declined" and "handled" distinct.
  */
 export function dispatchShortcut(event: KeyboardEvent, ctx: ShortcutContext): boolean {
   const name = keyName(event);
   const binding = lookupBinding(name);
   if (!binding) return false;
+  let handled = false;
+  try {
+    handled = binding.run(ctx) !== false;
+  } catch {
+    // A throwing binding has not done the command; leave the key alone rather
+    // than reporting success for something that never ran.
+    return false;
+  }
+  if (!handled) return false;
   event.preventDefault();
   event.stopPropagation();
-  try {
-    return binding.run(ctx) !== false;
-  } catch {
-    // A binding that throws must not swallow the key silently.
-    return true;
-  }
+  return true;
 }

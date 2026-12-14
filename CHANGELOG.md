@@ -7,7 +7,7 @@ Typora 式的**即时渲染** Markdown 编辑体验，跑在 VS Code 里，但�
 这条不是口号，`npm test` 与真机集成测试会量给你看。
 
 状态：源文件安全、交互层、拼写检查、DOCX 导出、查找替换均已完成。
-551 个测试 + 宿主 smoke 全绿（真机集成测试另跑 `npm run test:integration`，需本机 VS Code）。
+552 个测试 + 宿主 smoke 全绿（真机集成测试另跑 `npm run test:integration`，需本机 VS Code）。
 
 本文只保留「为什么这么做」和结论。逐文件的改动清单看 git 历史，逐条实现细节看代码注释。
 
@@ -18,7 +18,7 @@ Typora 式的**即时渲染** Markdown 编辑体验，跑在 VS Code 里，但�
 ```bash
 npm install
 npm run build          # dist/extension.js + dist/webview.js + dist/webview.css
-npm test               # 551 个测试 + 宿主 smoke，约 45 秒
+npm test               # 552 个测试 + 宿主 smoke，约 45 秒
 ```
 
 在本目录按 `F5`（`.vscode/launch.json` 已配好）。或：
@@ -1188,3 +1188,52 @@ Ctrl+S 与关闭窗格都少一次往返回合。
 真跑通。**这是第二次遇到「测试自己把失败读成跳过」**，和探针那条假中止同型：跳过不是通过。
 
 验证：typecheck 干净；**551 个测试 + 宿主 smoke 全绿**；新增 10 条测试（`test/docxCore.test.mjs` 里两套库的落点、合并优先级与 key 校验 2 条，`test/exportDialog.test.mjs` 里「保存到」单选与无工作区回落 2 条，`test/syncFlush.test.mjs` 6 条）。
+
+### 设置项与快捷键审计：三个假选项、两个静默空操作（2026-12-14 续五十七）
+
+用户问：「检查设置项是否有真的意义，比如 typoraShortcuts，没有第二种快捷方式了吧？
+检查快捷键是否有真的意义和实现，没用的删除。」逐条查完，结论是**三个设置值根本没有
+实现，两个快捷键是静默空操作**。
+
+**① `mdLive.typoraShortcuts` 删掉。** 它的说明写着「关掉则回到 TipTap 默认与 VS Code
+键位」，实测不成立：关掉之后只剩编辑器自带的 Ctrl+B / I / U / E（其中 Ctrl+E 还是
+TipTap 自己的行内代码），Ctrl+1~6、Ctrl+Shift+Q、Ctrl+/ 等**全部变成空操作** ——
+webview 是按键孤岛，自定义绑定停用后这些键不会「落到 VS Code」，而是谁都不管。
+既然本扩展只有一套键位、关掉只有一个「全都没有」的结果，这个开关就是纯负债：删掉选项、
+连同 `EditorOptions.typoraShortcuts`、`editor.ts` 里的短路分支、探针里的占位字段一起删。
+
+**② `mdLive.mermaid.look` 的枚举里两个值不存在。** mermaid 12 的 `LOOKS` 集合是
+`classic` / `handDrawn` / `neo`，而枚举里写的是 `classic` / `neo` / `neobrutalism` /
+`redux` —— 后两个 mermaid 不认识，`readAppearance` 会把它判成不可用并**静默回落到默认**。
+选了它们看起来就是「设置没生效」。已按 mermaid 的真实取值改正，补上真正存在的
+`handDrawn`（rough.js 手绘），并把类型里的 `neobrutalism` / `redux` 一并去掉。
+
+**③ `mdLive.docx.numbering` 的 `ask` 删掉。** 说明写「ask=每次导出前问」，但全仓没有
+任何一处读这个值去弹询问 —— 对话框里的「章节自动编码」复选框本来就每次都问。实现只有
+`settings.numbering === 'off' ? 'off' : 'auto'`，所以 `ask` 与 `auto` 完全等价。
+枚举收成 `auto` / `off`，默认值从 `ask` 改成 `auto`（行为不变），说明改写为「对话框里
+那个复选框的默认勾选状态」。
+
+**④ `NEVER_HANDLED` 是死代码。** 它列着 11 个「必须留给 VS Code」的 chord（Ctrl+P、
+Ctrl+W、F1…），但绑定表里**一个都没有** —— 不在表里的键本来就不会被消费，
+`lookupBinding` 永远查不到。集合与绑定表零交集，等于从未生效过。删掉，测试改成
+**行为断言**：这些键按下去不被 `preventDefault`（并补上 F1）。
+
+**⑤ Alt+← / Alt+→ 换列一直是空操作，两个 bug 叠在一起。**
+第一个：`selectCell` 用 `cellPos + 1` 建 `CellSelection`，而它要求的是**行级**位置
+（构造里 `node(-1)` 取表）；传格内位置后 `node(-1)` 变成 `tableRow`，`TableMap.get`
+抛 `Not a table node: tableRow`。第二个更隐蔽：列号是从 `selectionCell` 的解析位置往上
+走 children 数出来的，但 `selectionCell` 返回的位置本来就停在**行**这一层，于是「行在表里
+的序号」被当成列号 —— 恒为 0。右移看起来能用（它把第 0 列往右挪），左移算出 `to = -1`
+就直接放弃。现在直接用 `selectedRect(state).left`，两个方向都真的换列。
+
+**⑥ `dispatchShortcut` 先 `preventDefault()` 再执行绑定。** 绑定拒绝执行时（表格外的
+Ctrl+Enter、非标题上的 Ctrl+-、非列表里的 Ctrl+]）按键**已经被吃掉**，绑定又返回 false，
+两头都不管：`Ctrl+Enter` 的硬换行因此永远出不来。改成**先执行、成功才 preventDefault**，
+「拒绝」与「已处理」从此是两个结果。
+
+**顺手删的**：`syncController.hasPendingEdit()`（零引用）、`selectionCell` 的 import
+（改完 ⑤ 之后不再用）。
+
+验证：typecheck 干净；**552 个测试 + 宿主 smoke 全绿**（新增 2 条：表格换列两方向、
+绑定拒绝时放行按键；替换了原来那条 `typoraShortcuts` 开关测试）。

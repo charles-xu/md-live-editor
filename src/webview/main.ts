@@ -128,7 +128,6 @@ let options: EditorOptions = {
   imageFolder: 'assets',
   mermaidTheme: 'redux-color',
   mermaidLook: 'neo',
-  typoraShortcuts: true,
   fontFamily: '',
   fontSize: 0,
   lineHeight: 0,
@@ -1480,7 +1479,6 @@ editor = createEditor(editorHost, { mermaidTheme: options.mermaidTheme, mermaidL
     editorHost.classList.toggle('is-typewriter-mode', modes.typewriter);
     typewriterScroll();
   },
-  typoraShortcuts: options.typoraShortcuts !== false,
 });
 
 editor.on('selectionUpdate', persistPresentationState);

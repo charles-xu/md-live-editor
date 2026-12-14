@@ -42,7 +42,7 @@ export { editingMathCount } from './extensions/math';
 
 export interface EditorSettings {
   mermaidTheme: string;
-  mermaidLook: 'classic' | 'neo' | 'neobrutalism' | 'redux';
+  mermaidLook: 'classic' | 'handDrawn' | 'neo';
 }
 
 export interface EditorCallbacks {
@@ -54,8 +54,6 @@ export interface EditorCallbacks {
   host?: HostBridge;
   toggleFocusMode?: () => void;
   toggleTypewriterMode?: () => void;
-  /** Set false to leave keys to TipTap's defaults and VS Code. */
-  typoraShortcuts?: boolean;
   /** Something about pasted content the user should be told about. */
   onPasteWarning?: (warning: string) => void;
   /** Spelling-check state (ignored words). Defaults to empty; missing = no ignore list. */
@@ -175,7 +173,6 @@ export function createEditor(
         //   - Enter 让 ProseMirror 切开当前文本块（图被切成两块，第二块掉到围栏外）。
         // 两者都有实测，见 sourcePanelKeys.ts 的头部注释。
         if (handleSourceKey(view, event as KeyboardEvent)) return true;
-        if (callbacks.typoraShortcuts === false) return false;
         const ctx: ShortcutContext = {
           editor,
           host: callbacks.host ?? noopHost,
