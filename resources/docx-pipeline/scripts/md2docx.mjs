@@ -27,6 +27,7 @@ import { readZip, writeZip } from './lib/zip.mjs';
 import { applyPageFurniture } from './lib/page-furniture.mjs';
 import { TEMPLATE_REV, validateProfile, formatProfileProblems } from './lib/docx-style.mjs';
 import { parseArgs, flagOn, strOpt, assertNoBare } from './lib/args.mjs';
+import { replaceFences, scanMermaidFences } from './lib/mermaid-fences.mjs';
 import { styleOverrideDocx } from './lib/style-override.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -165,9 +166,22 @@ const title = opt.title || firstH1 || meta.title || path.basename(src, path.extn
 // 2b) mermaid 块 -> PNG（只改送给 pandoc 的临时正文；真源里保留 mermaid 源码）
 let bodyForDoc = bodyMd;
 let mermaid = null;
-// 缩进围栏（`  ```mermaid` 前导空格 ≤3）也能匹配；Markdown 语法本身允许。
-const MMD_OPEN = /^([ \t]{0,3})```mermaid[^\n]*$/gm;
-const mmdCount = (bodyMd.match(/^[ \t]{0,3}```mermaid/gm) || []).length;
+// 围栏的识别只有一处：lib/mermaid-fences.mjs。这里曾经与 render-mermaid.mjs
+// 各写一条正则（都只认「顶格或 ≤3 空格」的反引号围栏），于是列表项里缩进 4 格的
+// mermaid **两边都匹配不到** —— 不计数、不渲染、不替换，源码原样进 Word；而
+// 「块数与图片数不一致就中止」的守卫拿的是同一个错误计数，所以永远不触发。
+const mermaidFences = scanMermaidFences(bodyMd);
+const mmdCount = mermaidFences.length;
+const unclosed = mermaidFences.filter(fence => !fence.closed);
+if (unclosed.length) {
+  // 未闭合围栏在 CommonMark 里延伸到文末：图能渲染，但替换会把后面整篇正文
+  // 吞进图片段落。宁可停下来说清楚，也不要输出一份被吃掉的文档。
+  console.error(
+    `❌ 第 ${unclosed.map(f => f.line).join('、')} 行的 mermaid 围栏没有闭合（缺少结尾的 \`\`\`）。`
+  );
+  console.error('   未闭合的围栏按 Markdown 规则会延伸到文末，替换成图片会吞掉后面的正文。请先补上闭合围栏。');
+  process.exit(1);
+}
 if (mmdCount && !flagOn(opt, 'no-mermaid')) {
   const outDir = path.resolve(opt.assets || path.join(path.dirname(path.resolve(src)), 'assets'));
   const rr = spawnSync(NODE, [path.join(HERE, 'render-mermaid.mjs'), path.resolve(src), '--out-dir=' + outDir, '--scale=' + strOpt(opt, 'mermaid-scale', 2)], { encoding: 'utf8', maxBuffer: 1 << 26 });
@@ -187,7 +201,7 @@ if (mmdCount && !flagOn(opt, 'no-mermaid')) {
     console.error('绕过：--keep-mermaid-code 把图当代码文本发布，或 --no-mermaid 保留代码块。');
     process.exit(1);
   }
-  // 缩进围栏也替换成图片引用。正则按「开围栏≤3空格缩进 → 内容 → 闭围栏≤3空格」匹配。
+  // 替换与计数共用同一次扫描，所以「数到 3 个只换 2 个」在结构上不可能再发生。
   //
   // ⚠️ 替换结果必须在**独立段落**里，两侧留空行，且顶格不缩进。这里踩过两次坑：
   //
@@ -206,10 +220,11 @@ if (mmdCount && !flagOn(opt, 'no-mermaid')) {
   //
   //     同一条围栏前加一个空行就正常（imgParaCentered=1）。所以这里显式补空行，
   //     不指望源文档恰好排得规范。
-  bodyForDoc = bodyMd.replace(/^([ \t]{0,3})```mermaid[^\n]*\n([\s\S]*?)^([ \t]{0,3})```[ \t]*$/gm, () => {
+  const replaced = replaceFences(bodyMd, mermaidFences, () => {
     const im = imgs[k++];
     return im ? `\n![${im.alt}](${im.file})\n` : '\n';
   });
+  bodyForDoc = replaced;
 }
 
 // 2b-2) 手写图片行的归一化。**必须独立于 mermaid**：源文档里手写的独立图片行

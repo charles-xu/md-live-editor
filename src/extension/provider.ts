@@ -38,6 +38,11 @@ export interface MermaidSelfTestReport {
 
 interface ViewState {
   panel: vscode.WebviewPanel;
+  /**
+   * The TextDocument this view renders. Kept so a view can name its document
+   * outside the message handler (e.g. when recording the bytes it holds).
+   */
+  document: vscode.TextDocument;
   generation: string;
   ready: boolean;
   documentVersion: number;
@@ -214,6 +219,16 @@ export class MarkdownLiveEditorProvider implements vscode.CustomTextEditorProvid
   private readonly lastApplied = new Map<string, string>();
   /** Which view produced `lastApplied`, so it is not re-fed its own echo. */
   private readonly lastAppliedSource = new Map<string, string>();
+  /**
+   * The newest bytes the renderer is known to hold, per document.
+   *
+   * One job: if VS Code reverts the shared buffer because the user answered
+   * "Don't Save" while closing ONE of two panes, these are the bytes to put
+   * back so the pane that stays open keeps its content. Refreshed on `init`,
+   * `sync`, `anchor.basis`, every acknowledged write-back, every save and every
+   * ordinary content change. See `restoreRevertedBuffer`.
+   */
+  private readonly lastGoodText = new Map<string, string>();
   /** Panels refused because their scheme is unsupported. */
   private readonly unsupported = new Map<string, vscode.WebviewPanel>();
   /** Set by registerDocxCommands: drives the in-webview export dialog. */
@@ -353,6 +368,7 @@ export class MarkdownLiveEditorProvider implements vscode.CustomTextEditorProvid
 
     const view: ViewState = {
       panel,
+      document,
       generation: createId('view'),
       ready: false,
       documentVersion: document.version,
@@ -375,6 +391,7 @@ export class MarkdownLiveEditorProvider implements vscode.CustomTextEditorProvid
         view.ready = true;
         view.lastSynced = document.getText();
         view.lastBasis = document.getText();
+        this.rememberGoodText(view, document.getText());
         this.post(view, {
           type: 'init',
           protocolVersion: PROTOCOL_VERSION,
@@ -497,66 +514,16 @@ export class MarkdownLiveEditorProvider implements vscode.CustomTextEditorProvid
         this.coordinators.delete(key);
         this.lastApplied.delete(key);
         this.lastAppliedSource.delete(key);
+        this.lastGoodText.delete(key);
       }
       // The rich view and the raw source pane are two TABS onto ONE
-      // TextDocument. VS Code asks "do you want to save?" per tab, so closing
-      // one of the two asks about a file the other is still editing - and
-      // answering "Don't Save" reverts the SHARED buffer, which is how the
-      // content of the pane that stays open used to vanish. That is the
-      // "two editors" complaint.
-      //
-      // Rule: while some other editor for this document remains, persist
-      // silently - closing one pane is not a decision about the file. When this
-      // was the LAST editor, do nothing and let VS Code's own prompt be the
-      // reminder, which is the "ask me on the last close" behaviour asked for.
-      if (document.isDirty) void this.persistIfStillShown(document);
+      // TextDocument. VS Code's "save before closing?" is per tab and is
+      // decided from `isDirty` BEFORE this handler runs, so it cannot be
+      // suppressed from here - and it should not be: closing the LAST pane has
+      // to keep asking. What must not happen is its worst answer wiping the
+      // pane that stays open; that is handled where a revert becomes visible,
+      // in `onDocumentChanged`. See `restoreRevertedBuffer`.
     });
-  }
-
-  /**
-   * Save a document that another editor still has open.
-   *
-   * `flush` runs first so the bytes written are the bytes on screen (the
-   * renderer debounces its writes). Saving is what keeps VS Code from asking
-   * whether to keep changes when ONE of the two panes closes; with the last
-   * pane there is nothing to suppress and the native prompt must stand.
-   */
-  private async persistIfStillShown(document: vscode.TextDocument): Promise<void> {
-    // An untitled buffer has no path: `save()` would open the system save
-    // dialog on every pane switch. Its content lives in the shared buffer, so
-    // nothing is lost by skipping - the native prompt handles it.
-    if (document.uri.scheme !== 'file') return;
-    try {
-      await this.flush(document.uri);
-    } catch {
-      // A wedged queue must not stop the save below.
-    }
-    if (!document.isDirty) return;
-    if (!this.hasOtherEditorFor(document)) return;
-    try {
-      await document.save();
-    } catch {
-      // VS Code reports save failures itself; there is nothing to add here.
-    }
-  }
-
-  /**
-   * Is some OTHER pane still showing this document?
-   *
-   * Both halves count: a raw source pane in any editor group (found via
-   * `visibleTextEditors`), and a ready rich view. The rich-view check is
-   * deliberately blind to WHICH view is closing - the caller that asks is
-   * either the raw pane's close handler (the rich view is the other pane) or
-   * the rich panel's dispose (that view has already been removed from
-   * `this.views`, so anything left is genuinely another one).
-   */
-  private hasOtherEditorFor(document: vscode.TextDocument): boolean {
-    const uri = document.uri.toString();
-    if (vscode.window.visibleTextEditors.some(editor => editor.document.uri.toString() === uri)) {
-      return true;
-    }
-    const views = this.views.get(docKey(document.uri));
-    return Boolean(views && [...views].some(view => view.ready));
   }
 
   // ------------------------------------------------------------------ edits
@@ -611,6 +578,7 @@ export class MarkdownLiveEditorProvider implements vscode.CustomTextEditorProvid
           // applyEdit. Re-reading the document here is only to keep the cached
           // bytes exact after a minimal-range replacement.
           this.lastApplied.set(key, document.getText());
+          this.rememberGoodText(view, document.getText());
         }
         if (!applied) {
           this.lastApplied.delete(key);
@@ -702,9 +670,51 @@ export class MarkdownLiveEditorProvider implements vscode.CustomTextEditorProvid
     const views = this.views.get(key);
     if (!views || views.size === 0) return;
     // Pure dirty-state transitions (save / autosave) carry no content change.
-    if (event.contentChanges.length === 0) return;
+    // A close-prompt revert can arrive either way; it is recognised by
+    // `handleContentChange` comparing against the last GOOD text, so nothing
+    // needs deciding here.
+    if (event.contentChanges.length === 0) {
+      if (!event.document.isDirty) void this.restoreRevertedBuffer(event.document, views);
+      return;
+    }
 
+    void this.handleContentChange(event, views);
+  }
+
+  /**
+   * Route one content change.
+   *
+   * Two events look identical from here and must not be mixed up:
+   *
+   *  - a **close-prompt revert**: the buffer goes back to the bytes on disk and
+   *    becomes clean; with another pane still showing the document, that is
+   *    content the user is still looking at, so it has to come back;
+   *  - a **user undo that lands on the saved state**: also clean, also equal to
+   *    disk - but that is the user's own decision and must be respected.
+   *
+   * The discriminator is the OTHER pane: a revert is only undone when another
+   * tab for the same document still exists. A lone pane has no "other pane" to
+   * protect, so an undo there is never touched (and closing that pane gets the
+   * native prompt, which is the behaviour asked for).
+   */
+  private async handleContentChange(
+    event: vscode.TextDocumentChangeEvent,
+    views: Set<ViewState>
+  ): Promise<void> {
+    // Only a clean buffer on a document with a second pane is worth a disk
+    // read - and that read is the same one `restoreRevertedBuffer` needs.
+    if (!event.document.isDirty && this.paneCountFor(event.document) >= 2) {
+      await this.restoreRevertedBuffer(event.document, views);
+      // Restored: the buffer is dirty again and the renderer already holds this
+      // text, so there is nothing to fan out.
+      if (event.document.isDirty) return;
+    }
+
+    const key = docKey(event.document.uri);
     const text = event.document.getText();
+    // Every content change on a document we show is the newest known state,
+    // whoever made it (this pane, the raw pane, an agent).
+    this.lastGoodText.set(key, text);
     const applied = this.lastApplied.get(key);
     if (applied !== undefined && applied === text) {
       // Echo of our own write-through. Sibling views still need the content,
@@ -733,8 +743,91 @@ export class MarkdownLiveEditorProvider implements vscode.CustomTextEditorProvid
     }
   }
 
+  /** How many tabs show this document right now. */
+  private paneCountFor(document: vscode.TextDocument): number {
+    const uri = document.uri.toString();
+    return vscode.window.tabGroups.all.reduce(
+      (count, group) =>
+        count +
+        group.tabs.filter(tab => (tab.input as { uri?: vscode.Uri } | undefined)?.uri?.toString() === uri).length,
+      0
+    );
+  }
+
+  /**
+   * Undo a "Don't Save" that took the buffer away from another pane.
+   *
+   * Closing one of two panes on the same TextDocument still asks VS Code's
+   * save question (the panes are different editor types, so the native
+   * "opened elsewhere" suppression does not apply - measured in 1.150), and
+   * "Don't Save" calls `revert()` on the SHARED buffer: the pane that stays
+   * open loses what it was showing. The answer cannot be intercepted, but the
+   * result can be put back.
+   *
+   * The content to put back comes from `lastGoodText`: the bytes the rich view
+   * last acknowledged as its own (`init` / `sync` / `anchor.basis`), refreshed
+   * on every save. When the reverted buffer equals disk that is exactly the
+   * text the user would otherwise lose.
+   *
+   * Gated on another pane still existing. When this was the last pane, the
+   * revert IS the user's decision and must be left alone - and closing that
+   * last pane will correctly ask again, because re-applying the text makes the
+   * buffer dirty.
+   */
+  private async restoreRevertedBuffer(
+    document: vscode.TextDocument,
+    views: Set<ViewState>
+  ): Promise<void> {
+    if (document.isClosed) return;
+    if (document.uri.scheme !== 'file') return;
+    // Another TAB must still show this document. Counting tabs (not editors)
+    // is what keeps the last close honest: with one tab left, "Don't Save" is
+    // a decision about the file and must be respected.
+    if (this.paneCountFor(document) < 2) return;
+    const key = docKey(document.uri);
+    const known = this.lastGoodText.get(key);
+    if (known === undefined) return;
+    const current = document.getText();
+    if (sameText(known, current)) return;
+    const onDisk = await this.diskText(document);
+    if (onDisk === undefined || !sameText(onDisk, current)) return;
+    if (![...views].some(view => view.ready)) return;
+    const edit = new vscode.WorkspaceEdit();
+    edit.replace(
+      document.uri,
+      new vscode.Range(document.positionAt(0), document.positionAt(current.length)),
+      known
+    );
+    try {
+      await vscode.workspace.applyEdit(edit);
+      this.logger?.appendLine(
+        '[close] 关闭一个窗格时共享缓冲区被回滚，已恢复另一个窗格的内容（仍未保存）'
+      );
+      void vscode.window.showInformationMessage(
+        'Markdown Live: 关闭窗格时的「不保存」被撤销——另一个窗格还在编辑这份文档，内容已恢复且仍未保存。'
+      );
+    } catch {
+      // Nothing more to do; the remaining pane shows the reverted text and the
+      // user's next save would write it. Say nothing rather than nag: the
+      // reverted state is visible.
+    }
+  }
+
+  /** The document's bytes on disk, or undefined when they cannot be read. */
+  private async diskText(document: vscode.TextDocument): Promise<string | undefined> {
+    try {
+      const bytes = await vscode.workspace.fs.readFile(document.uri);
+      return new TextDecoder().decode(bytes);
+    } catch {
+      return undefined;
+    }
+  }
+
   private async onDocumentSaved(document: vscode.TextDocument): Promise<void> {
     const key = docKey(document.uri);
+    // A save is the new baseline: if the buffer is reverted later, coming back
+    // to this text is the correct restore.
+    this.lastGoodText.set(key, document.getText());
     const coordinator = this.coordinators.get(key);
     if (!coordinator) return;
     await coordinator.flush();
@@ -1124,12 +1217,12 @@ export class MarkdownLiveEditorProvider implements vscode.CustomTextEditorProvid
       view.sourcePaneListener?.dispose();
       view.sourcePaneListener = undefined;
       this.updateViewportWatch(document, view);
-      // The raw pane is gone, the rich view stays - same document, so nothing
-      // is lost. What still has to happen is the other direction: VS Code would
-      // otherwise ask about this document when that OTHER tab closes while it
-      // is still open here. Persist silently; the prompt stays for the last
-      // editor. See `persistIfStillShown`.
-      if (document.isDirty) void this.persistIfStillShown(document);
+      // The raw pane is gone and the rich view stays. If the user answered the
+      // close prompt with "Don't Save", the shared buffer has already been
+      // reverted - `restoreRevertedBuffer` puts it back so the pane that is
+      // still open keeps its content (and the save prompt returns on the last
+      // close). Closing one pane never saves on its own.
+      void this.restoreRevertedBuffer(document, new Set([view]));
     });
     view.sourcePaneListener?.dispose();
     view.sourcePaneListener = listener;
@@ -1438,11 +1531,25 @@ export class MarkdownLiveEditorProvider implements vscode.CustomTextEditorProvid
     source: 'external' | 'replay'
   ): void {
     view.lastSynced = text;
+    this.rememberGoodText(view, text);
     // This content reaches the renderer as `sync`, which rebuilds the document
     // AND the map basis from it - so it is the basis now, and a later
     // `pushBasis` of the same bytes would be a wasted whole-document message.
     view.lastBasis = text;
     this.post(view, { type: 'sync', content: text, documentVersion: version, source });
+  }
+
+  /**
+   * Remember the bytes the renderer is known to hold.
+   *
+   * `lastGoodText` answers one question only: "if the shared buffer is reverted
+   * under us, what should come back?" Every point where the renderer is handed
+   * content (`init`, `sync`, `anchor.basis`, a write-back it acknowledged, a
+   * save) refreshes it. See `restoreRevertedBuffer`.
+   */
+  private rememberGoodText(view: ViewState, text: string): void {
+    const key = docKey(view.document.uri);
+    this.lastGoodText.set(key, text);
   }
 
   /**
@@ -1459,6 +1566,7 @@ export class MarkdownLiveEditorProvider implements vscode.CustomTextEditorProvid
    * cost on every keystroke burst.
    */
   private pushBasis(view: ViewState, content: string): void {
+    this.rememberGoodText(view, content);
     if (!view.ready || !view.watching) return;
     // The same text again is the common case (a suppressed write-back keeps the
     // bytes, and a burst often settles on content we already sent). Sending the

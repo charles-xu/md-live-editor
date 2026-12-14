@@ -29,6 +29,7 @@ import zlib from 'node:zlib';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, flagOn, strOpt, assertNoBare } from './lib/args.mjs';
+import { scanMermaidFences } from './lib/mermaid-fences.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SKILL = path.dirname(HERE);
@@ -117,25 +118,13 @@ if (!LIB) {
 // ---------- 抽块 + 定位章节/图题
 const md = fs.readFileSync(SRC_ABS, 'utf8');
 const blocks = [];
-const re = /^([ \t]{0,3})```mermaid[^\n]*\n([\s\S]*?)^([ \t]{0,3})```[ \t]*$/gm;
-let m;
-while ((m = re.exec(md))) {
-  const before = md.slice(0, m.index);
-  const line = before.split(NL).length;
-  const openIndent = m[1];
-  const closeIndent = m[3];
-  // 围栏内内容去掉围栏本身的缩进。Markdown 缩进围栏：块内每行共享前导
-  // 空格，解围栏时剥掉。若开始/结束围栏缩进不一致，以开围栏缩进为准。
-  const strip = (raw) => raw
-    .replace(/\s+$/, '')
-    .split(NL)
-    .map((l) => {
-      const ind = l.match(/^[ \t]*/)[0];
-      const take = Math.min(openIndent.length, ind.length);
-      return l.slice(take);
-    })
-    .join(NL);
-  const code = strip(m[2]);
+// 围栏识别只走 lib/mermaid-fences.mjs —— 与 md2docx.mjs 共用同一份扫描。
+// 两边各写一条正则时，列表项里缩进 4 格的 mermaid 块在**两边都**匹配不到：
+// 这里不渲染，那边不替换，源码原样进 Word（2026-12-14 实测复现）。
+for (const fence of scanMermaidFences(md)) {
+  const before = md.slice(0, fence.start);
+  const line = fence.line;
+  const code = fence.code;
   // 图题兜底不能用 frontmatter 首行（会是 '---'），先剥掉 --- 配置块
   const codeBody = (() => {
     const ls = code.split(NL);
