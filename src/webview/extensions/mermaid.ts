@@ -233,6 +233,19 @@ export const Mermaid = Node.create<MermaidOptions>({
 
       const source = document.createElement('pre');
       source.className = 'mle-mermaid-source';
+      /**
+       * 行号列。放在 `contentDOM` **外面**：里面是 ProseMirror 管的文本，切碎
+       * 它会打乱光标与选区；外面则由 `ignoreMutation: () => true` 放行。
+       *
+       * 为什么需要：mermaid 的语法错误报「第 N 行」，没有行号就得自己数。用户
+       * 2026-12-15 要求「mermaid 编辑视图里加下行号，方便定位问题」。
+       *
+       * 行数取自当前源码的换行数——与用户看到的一致（源码区不折行，见
+       * `theme.css` 里 `.mle-mermaid-source code` 的说明）。
+       */
+      const lines = document.createElement('div');
+      lines.className = 'mle-source-lines';
+      lines.setAttribute('aria-hidden', 'true');
       const code = document.createElement('code');
 
       let timer: number | undefined;
@@ -262,8 +275,28 @@ export const Mermaid = Node.create<MermaidOptions>({
         onDelete: onDeleteFromSource,
         deleteLabel: '删除图表',
       });
-      source.append(bar, code);
+      source.append(bar, lines, code);
       dom.append(preview, source);
+
+      /**
+       * 行号跟着源码走。写在 `setMode` 与 `update` 都会经过的地方，避免两处各
+       * 自维护一份「什么时候该刷新」。
+       *
+       * 数的是**节点文本**而不是 `code.textContent`：`update` 在 ProseMirror
+       * 把新内容写进 `contentDOM` **之前**调用，那一刻读 DOM 拿到的是上一轮的
+       * 文本（实测：回车新增一行后源码已是 6 行，行号还停在 5）。节点文本总是
+       * 新的，创建时也算得对（那时 `code` 还是空的）。
+       *
+       * 用 `textContent` 而不是逐行建元素：行号是派生内容，重建成一次字符串最
+       * 省事；`white-space: pre` 保证它们一行一个，与 `code` 的行高对齐。
+       */
+      const refreshLineNumbers = (): void => {
+        const count = Math.max(1, currentNode.textContent.split('\n').length);
+        let out = '1';
+        for (let n = 2; n <= count; n += 1) out += `\n${n}`;
+        if (lines.textContent !== out) lines.textContent = out;
+      };
+      refreshLineNumbers();
 
       /**
        * 当前这个 NodeView 的登记项（只在编辑态挂在表里）。见 `sourceEdit.ts`
@@ -288,6 +321,8 @@ export const Mermaid = Node.create<MermaidOptions>({
         dom.classList.toggle('is-preview', !editing);
         if (editing) {
           registerSourceEdit(self);
+          // 展开时把行号对齐到**当前**源码（可能刚被外部改过）。
+          refreshLineNumbers();
         } else {
           unregisterSourceEdit(self);
         }
@@ -513,6 +548,9 @@ export const Mermaid = Node.create<MermaidOptions>({
         update: updated => {
           if (updated.type.name !== 'mermaid') return false;
           currentNode = updated;
+          // 用户每敲一个字都会走到这里；行号必须跟着增减，否则按「第 N 行」
+          // 报错时数出来的位置是错的。
+          refreshLineNumbers();
           schedule();
           return true;
         },

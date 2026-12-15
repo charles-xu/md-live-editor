@@ -380,6 +380,80 @@ body {
   font-size: 0.85em;
 }
 
+/*
+ * mermaid 源码面板的行号。
+ *
+ * 用户 2026-12-15 要的：「mermaid 编辑视图里加下行号，方便定位问题」——mermaid
+ * 的语法错误通常报「第 N 行」，没有行号就得自己数。
+ *
+ * 为什么行号是**独立的 DOM 元素**而不是 CSS 计数器：源码在 DOM 里是一整个文本
+ * 节点（`sequenceDiagram\n    participant A\n…`，实测确认），不是一行一个元素，
+ * 计数器无从数起。也不能每行包一个 `<span>`：`code` 是 NodeView 的 `contentDOM`，
+ * 由 ProseMirror 直接管理，切碎文本节点会让光标/选区错位。
+ *
+ * 所以行号放在 `code` **外面**（`ignoreMutation: () => true` 让 PM 不去管它），
+ * 位置与源码严格对齐靠两个前提：同一字体、同一行高、都不折行（`white-space: pre`），
+ * 见下面两处。滚动时两列一起滚——它们同在一个 `pre` 里。
+ *
+ * 用**两列网格**而不是 flex：`pre` 里除了行号与源码还有一个工具条
+ * （`.mle-source-bar`，提示语 + 完成/删除按钮）。flex 会把工具条也当成一栏挤到
+ * 左边，变成「工具条 | 行号 | 源码」并排；网格让工具条 `grid-column: 1 / -1`
+ * 独占一行，行号与源码才是下面那一行的两栏。
+ */
+.mle-mermaid-source {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+}
+
+/* 工具条横跨两栏，独占网格的第一行。 */
+.mle-mermaid-source > .mle-source-bar {
+  grid-column: 1 / -1;
+}
+
+/* 行号列：只在编辑态显示，预览态整块源码本来就隐藏。 */
+.mle-source-lines {
+  padding-right: 0.75em;
+  border-right: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.25));
+  margin-right: 0.75em;
+  text-align: right;
+  color: var(--vscode-editorLineNumber-foreground, rgba(128, 128, 128, 0.8));
+  opacity: 0.75;
+  user-select: none;
+  pointer-events: none;
+  /*
+   * 字号必须与 `code` 一致。`.mle-content pre code` 是 `0.9em`，而它嵌在
+   * `.mle-mermaid-source` 的 `0.85em` 里，所以 `code` 实际是 0.85×0.9 em；
+   * 行号列不是 `code` 的子元素，不会自动继承这一层乘法。实测不一致时每行累积
+   * 约 2px 偏差（5 行就差 9px），第 N 个数字会对到第 N+1 行上。
+   */
+  font-size: 0.9em;
+  /* 与 `code` 完全一致：任何一处不同步，行号就会逐行偏离。 */
+  white-space: pre;
+  font-variant-numeric: tabular-nums;
+}
+
+.mle-mermaid-source code {
+  min-width: 0;
+  /*
+   * 源码**不折行**，超宽就横向滚动。
+   *
+   * 折行会让行号彻底对不上：一条逻辑行排成两行时，它下面所有行号都会高出一整行
+   * 的高度（实测一条长标签折成两行后，第 3、4 个行号偏了 18px）。这不是拿标尺
+   * 校准能解决的——折了几行只有排版引擎知道，行号列与源码是两个元素，没法跟着
+   * 一起折。VS Code 自己的做法也是不折行、横向滚动，语义上还更清楚：「第 N 行」
+   * 与眼睛看到的那一行严格一一对应。
+   *
+   * 横向滚动只作用在 `code` 上：行号列留在原地不动，与编辑器里的行为一致。
+   */
+  overflow-x: auto;
+  white-space: pre;
+}
+
+/* 源码与行号共同的前提：两者都 `white-space: pre`、同一字号、同一行高。
+   少一样，第 N 个数字就会落到第 N+1 行上（见上面 `code` 里的说明）。 */
+
 /* Math ----------------------------------------------------------------- */
 .mle-content .tiptap-mathematics-render {
   display: inline-block;
@@ -736,6 +810,35 @@ body {
   display: none;
 }
 
+/*
+ * 查找命中的时候，把源码露出来。
+ *
+ * 用户 2026-12-15 报的：「搜 XDC 显示有 1 个匹配，但没有高亮」。XDC 在 mermaid
+ * 源码里——查找索引读的是节点的文本内容（mermaid 的文本就是它的源码），所以搜得到；
+ * 但默认视图把源码设成 display:none，高亮装饰画在一个看不见的元素上。
+ *
+ * 判据放在 CSS 里而不是 JS 里：命中范围是一组装饰，`setSearchHighlights` 已经把
+ * 它们画进文档了，用 `:has()` 看源码区里有没有命中即可，不需要再维护一份「哪些
+ * 图要展开」的状态，也就不会和查找面板的开合产生同步问题。查找结束（装饰清空）时
+ * 这条规则自然失效，源码自动收回，不需要额外的收尾逻辑。
+ *
+ * `.is-editing` 的优先级更高（源码本来就是展开的），两者不冲突。
+ */
+.mle-mermaid-wrap.is-preview:has(.mle-mermaid-source .mle-find-hit) .mle-mermaid-source {
+  /* 必须是 `grid` 而不是 `block`：行号与源码是两栏，退回 `block` 会让行号
+     变成一整段堆在源码上方。与基础规则的 `display` 保持一致，查找开始/结束时
+     只是显隐变化，不影响内部布局。 */
+  display: grid;
+}
+
+/* 同理：图里也画出命中标记，让用户一眼看到「在这张图里」。
+   预览 SVG 是渲染结果，文本与源码未必一一对应，所以不在这里做行内高亮，
+   只给整块一个「这里有命中」的边框。 */
+.mle-mermaid-wrap.is-preview:has(.mle-mermaid-source .mle-find-hit) .mle-mermaid-preview {
+  outline: 2px solid var(--vscode-editor-findMatchForeground, rgba(234, 92, 0, 0.9));
+  outline-offset: 2px;
+}
+
 .mle-mermaid-wrap.is-preview .mle-mermaid-preview {
   cursor: zoom-in;
 }
@@ -966,6 +1069,30 @@ body {
 .mle-content .mle-find-hit.is-current {
   background: var(--vscode-editor-findMatchBackground, rgba(234, 92, 0, 0.66));
   outline: 1px solid var(--vscode-editorOverviewRuler-findMatchForeground, rgba(234, 92, 0, 0.9));
+}
+
+/*
+ * 撤销 / 重做之后，闪一下「刚才动了哪里」。
+ *
+ * 用 editor-diff 那一族变量（VS Code 自己的增删对比色），语义最贴：用户看到的
+ * 是「刚刚被改回去的那段」。淡出比直接消失好——高亮是为了回答「发生了什么」，
+ * 一闪而过等于没回答；但不能常驻，否则和查找高亮抢同一块视觉。动画在
+ * `undoHighlight` 的清理定时器到期前把透明度降到 0，两种时长的关系见那里的注释。
+ */
+.mle-content .mle-undo-flash {
+  background: var(--vscode-diffEditor-insertedTextBackground, rgba(155, 185, 85, 0.28));
+  border-radius: 2px;
+  animation: mle-undo-flash-fade 1600ms ease-out forwards;
+}
+
+@keyframes mle-undo-flash-fade {
+  0%,
+  55% {
+    background: var(--vscode-diffEditor-insertedTextBackground, rgba(155, 185, 85, 0.28));
+  }
+  100% {
+    background: transparent;
+  }
 }
 
 /* ------------------------------------------------------------------ *

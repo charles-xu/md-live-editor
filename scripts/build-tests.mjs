@@ -41,6 +41,11 @@ const builds = [
   { ...shared, entryPoints: ['src/webview/extensions/svgSanitize.ts'], outfile: 'dist/test/svgSanitize.js' },
   { ...shared, entryPoints: ['src/extension/imageNames.ts'], outfile: 'dist/test/imageNames.js' },
   { ...shared, entryPoints: ['src/webview/undoAnchor.ts'], outfile: 'dist/test/undoAnchor.js' },
+  { ...shared, entryPoints: ['src/webview/undoHighlight.ts'], outfile: 'dist/test/undoHighlight.js' },
+  // prosemirror-history 的直出，供测试驱动撤销而不用模拟键盘。
+  // 它是 `@tiptap/pm` 内部的依赖，产品代码通过 `@tiptap/pm/history` 引入，
+  // 测试里不能 `import '@tiptap/pm/...'`（那是 tiptap 的裸模块名，node 解析不到）。
+  { ...shared, entryPoints: ['node_modules/prosemirror-history/dist/index.js'], outfile: 'dist/test/history-shim.js' },
   { ...shared, entryPoints: ['src/webview/extensions/diagramViewer.ts'], outfile: 'dist/test/diagramViewer.js' },
   { ...shared, entryPoints: ['src/webview/extensions/deferredLowlight.ts'], outfile: 'dist/test/deferredLowlight.js' },
   { ...shared, entryPoints: ['src/webview/tableBarPlacement.ts'], outfile: 'dist/test/tableBarPlacement.js' },
@@ -51,6 +56,7 @@ const builds = [
   { ...shared, entryPoints: ['src/webview/sourceIndent.ts'], outfile: 'dist/test/sourceIndent.js' },
   { ...shared, entryPoints: ['src/webview/searchPanel.ts'], outfile: 'dist/test/searchPanel.js' },
   { ...shared, entryPoints: ['src/webview/syncController.ts'], outfile: 'dist/test/syncController.js' },
+  { ...shared, entryPoints: ['src/webview/scrollBlockToCenter.ts'], outfile: 'dist/test/scrollBlockToCenter.js' },
 ];
 
 for (const build of builds) {

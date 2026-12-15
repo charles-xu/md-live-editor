@@ -375,13 +375,16 @@
     "probe:precision": "node scripts/probe/scroll-precision.mjs",
     "probe:math": "node scripts/probe/math-panel.mjs",
     "probe:search": "node scripts/probe/search-panel.mjs",
+    "probe:find": "node scripts/probe/find-in-mermaid.mjs",
+    "probe:mermaid-lines": "node scripts/probe/mermaid-line-numbers.mjs",
     "test": "node --test \"test/*.test.mjs\" && node scripts/smoke-host.mjs",
     "vscode:prepublish": "node scripts/build-spell.mjs && node esbuild.mjs --minify",
     "build:release": "node scripts/build-spell.mjs && node esbuild.mjs --minify",
     "test:integration": "node scripts/build-spell.mjs && node esbuild.mjs && node test/integration/runTest.mjs",
     "pretest": "node scripts/build-spell.mjs && node scripts/build-tests.mjs",
     "package": "node esbuild.mjs --minify && node node_modules/@vscode/vsce/vsce package --allow-missing-repository --no-dependencies --readme-path README.md --baseContentUrl https://github.com/charles-xu/md-live-editor/blob/master --baseImagesUrl https://github.com/charles-xu/md-live-editor/raw/master",
-    "install:vsix": "npm run package && code --install-extension md-live-editor-0.9.6.vsix"
+    "install:vsix": "npm run package && code --install-extension md-live-editor-0.9.6.vsix",
+    "probe:reveal": "node scripts/probe/reveal-center.mjs"
   },
   "dependencies": {
     "@tiptap/core": "3.35.0",

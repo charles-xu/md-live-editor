@@ -18,6 +18,7 @@
  *   - the list can never disagree with the headings.
  */
 import { Node, mergeAttributes } from '@tiptap/core';
+import { scrollBlockToCenter } from '../scrollBlockToCenter';
 import type { NodeViewRendererProps } from '@tiptap/core';
 import type { Node as PMNode } from '@tiptap/pm/model';
 import { slugify } from '../../extension/sync/headings';
@@ -155,9 +156,11 @@ export const Toc = Node.create({
       const refresh = (): void => {
         const headings = collectHeadings(props.editor.state.doc);
         list.replaceChildren(buildList(headings, pos => {
-          props.editor.chain().focus().setTextSelection(pos + 1).run();
-          const target = props.editor.view.nodeDOM(pos) as HTMLElement | null;
-          target?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          // 与大纲同一个口径：标题滚到视口正中。`focus()` 的自动
+          // `scrollIntoView()` 必须关掉，否则它下一帧执行的边缘对齐会覆盖居中。
+          props.editor.chain().focus(null, { scrollIntoView: false }).setTextSelection(pos + 1).run();
+          const host = props.editor.view.dom.closest('.mle-host') as HTMLElement | null;
+          scrollBlockToCenter(host, props.editor.view.nodeDOM(pos) as HTMLElement | null);
         }));
       };
 

@@ -32,7 +32,10 @@
 | [`viewport-sync.mjs`](viewport-sync.mjs) | `node scripts/probe/viewport-sync.mjs` | `.mle-host` 真是滚动容器；打开 watch 后顶部立刻报**文件行**；往下滚行号单调增大；滚到底落在文档后半段 |
 | [`scroll-precision.mjs`](scroll-precision.mjs) | `node scripts/probe/scroll-precision.mjs [文档]` | 行号单调不减且每个采样点都落在某个块内；**底本**对（每块拟合出的块首行 = 它在文件里的真实行号，平均 \|偏差\| ≤ 1 行）；**块内跟随**（长块里行号确实在推进，且 `reveal.line` 往返残差 ≤ 3 行） |
 | [`math-panel.mjs`](math-panel.mjs) | `node scripts/probe/math-panel.mjs` | 双击块公式就地展开源码面板；改 LaTeX 预览实时重排；Esc 收起并写回；面板里的删除连 `$$` 一起删；mermaid 面板有同样的删除 |
+| [`reveal-center.mjs`](reveal-center.mjs) | `node scripts/probe/reveal-center.mjs` | 点大纲里的章节后，标题中线落在视口中线 ±24px（靠上 / 中间 / 靠下三处都测）；内容缩放 200% 时同样成立 |
 | [`search-panel.mjs`](search-panel.mjs) | `node scripts/probe/search-panel.mjs` | `Ctrl+F` 打开面板并聚焦、输入后计数 `1/3` + 三处高亮 + 跳到第一个命中、`Enter` 走下一处、`Ctrl+H` 展开替换行、替换真的改到文档且**一次 Ctrl+Z 全退回**、`Esc` 关闭且焦点回编辑器、关掉后高亮清零；源码面板里 `Tab` 插入**两个空格**（不是制表符）且**不**跳到「完成」按钮、`Shift+Tab` 往返无损、`Enter` 插入换行且**不**把节点切成两块、公式框里同样；渲染失败时**不**把光标搬到源码末尾；mermaid 接受 2/4 空格与制表符缩进（旧文档照样渲染） |
+| [`find-in-mermaid.mjs`](find-in-mermaid.mjs) | `node scripts/probe/find-in-mermaid.mjs` | 搜 mermaid 源码里的词计数命中、源码区被临时露出、高亮元素有可见高度、图上有命中边框；露出时行号仍在源码左侧（源码区是两栏网格，不是 `block`）、清空后源码收回且装饰清零 |
+| [`mermaid-line-numbers.mjs`](mermaid-line-numbers.mjs) | `node scripts/probe/mermaid-line-numbers.mjs` | 展开源码后行号个数 = 源码行数且从 1 连续；**每个行号数字的竖直位置与它那一行源码一致（偏差 ≤ 1px）**；工具条横跨面板并独占两栏上方（分栏不会把它挤成一栏）；行号不参与文本选择；回车增行后行号跟着加一个 |
 
 `viewport-sync.mjs` 补的是宿主 smoke 测不到的那一段：桩里的 `postMessage` 是被直接
 调用的，看不到「真滚一下会不会触发上报」。**顶部一行报不出来**这类 bug 只在真布局里
@@ -64,9 +67,11 @@ npm run probe:viewport   # 三处联动的视口上报
 npm run probe:precision  # 源码区跟随精度（底本 + 块内）
 npm run probe:math       # 公式源码面板
 npm run probe:search     # 查找替换面板 + 源码区 Tab / 光标
+npm run probe:find       # 查找命中落在 mermaid 源码里时露出源码
+npm run probe:mermaid-lines  # mermaid 源码面板的行号与对齐
 ```
 
-六个探针都需要先 `npm run build`（它们读 `dist/`）。
+八个探针都需要先 `npm run build`（它们读 `dist/`）。
 
 ## 写新探针
 

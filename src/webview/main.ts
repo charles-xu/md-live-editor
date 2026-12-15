@@ -13,13 +13,16 @@ import {
   parsePresentationState,
 } from './presentationState';
 import { setResourceBase } from './extensions/image';
+import { scrollBlockToCenter, scrollToCenterY } from './scrollBlockToCenter';
+import { undoChangeFromTransaction, blockPosAt } from './undoHighlight';
 import { applyExternalContent } from './externalContent';
 import { mapBlocksToSourceLines, normalizeForAnchor } from './sourceAnchor';
 import { buildSearchIndex, docToOffset, rangeToDoc } from './searchIndex';
 import { expandReplacement, type Match } from './searchQuery';
 import { createSearchPanel, refreshSearchPanel } from './searchPanel';
-import { setSearchHighlights } from './extensions/searchHighlight';
+import { setSearchHighlights, setUndoFlash } from './extensions/searchHighlight';
 import { TextSelection } from '@tiptap/pm/state';
+import { isHistoryTransaction } from '@tiptap/pm/history';
 import { PROTOCOL_VERSION, EXT_BY_MIME, type EditorOptions, type ExportDialogAction, type HostToWebview, type LossReportDto } from '../shared/protocol';
 import type { HostBridge } from './shortcuts';
 import { TYPORA_BINDINGS } from './shortcuts';
@@ -676,9 +679,49 @@ function revealHeading(text: string, level: number): void {
     }
   });
   if (target < 0) return;
-  editor.chain().focus().setTextSelection(target + 1).run();
-  const dom = editor.view.nodeDOM(target) as HTMLElement | null;
-  dom?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  // `scrollIntoView: false` 是必需的：tiptap 的 `focus()` 会在下一帧的 rAF 里再跑
+  // 一次 `view.scrollIntoView()`（最近边缘对齐），它晚于下面的居中执行，会把刚
+  // 居中好的标题拉回视口边缘。
+  editor.chain().focus(null, { scrollIntoView: false }).setTextSelection(target + 1).run();
+  scrollBlockToCenter(editorHost, editor.view.nodeDOM(target) as HTMLElement | null);
+}
+
+/**
+ * 撤销/重做之后：把刚才改动的那一段滚到视口正中，并闪一下高亮。
+ *
+ * 用户 2026-12-15 报的：「CTRL+Z 撤销时，能否跳转并高亮对应修改的地方，不然不知道
+ * 发生了什么」。长文档里撤销之后，除了光标什么都没留下，用户既不知道撤掉了什么，
+ * 也不知道它在哪。
+ *
+ * 改动范围从历史事务的逆 step 里取（见 `undoHighlight.ts`）：实测在「第一段文字」
+ * 里插入三个字再撤销，拿到 `{from:5, to:8}`，正是那三个字。不需要额外快照。
+ *
+ * 滚动自己算而不是交给 ProseMirror：它的 `scrollIntoView()` 是「最近边缘对齐」，
+ * 与大纲点击踩过的是同一个坑——那样滚动的位置可能离屏幕中线很远，等于没指。
+ * 高亮挂在装饰器上（`setUndoFlash`），所以既不进 Markdown 也不进撤销栈。
+ */
+let undoFlashTimer: number | undefined;
+
+function showUndoChange(transaction: Parameters<typeof undoChangeFromTransaction>[0]): void {
+  const change = undoChangeFromTransaction(transaction);
+  if (!change) return;
+  // 改动所在的**顶层块**：`nodeDOM(change.from)` 在内联位置（段落中间的某个字）
+  // 拿到的是那段文字自己的包装节点，不是段落——直接拿它居中会把目标算在半个块上，
+  // 实测偏差 192px。先解析到顶层节点的起始位置再取 DOM。
+  const blockPos = blockPosAt(editor.state.doc, change.from);
+  const block = editor.view.nodeDOM(blockPos) as HTMLElement | null;
+  // 先滚：`scrollBlockToCenter` 用的是当前布局的 rect，滚动之后再画高亮，
+  // 位置才对得上（画高亮本身不改变布局，但读 rect 时最好已经滚完）。
+  scrollBlockToCenter(editorHost, block, 'auto');
+  setUndoFlash(editor.view, [change]);
+  if (undoFlashTimer !== undefined) window.clearTimeout(undoFlashTimer);
+  // 比 CSS 动画（1600ms）略长：动画先把背景淡到透明，再由这里把装饰删掉。
+  // 反过来（先删装饰、后淡出）会看到高亮突然消失；只淡出不删，装饰会一直挂在
+  // 文档上，下一次查找高亮刷新时才被覆盖，等于漏了一个常驻的装饰集合。
+  undoFlashTimer = window.setTimeout(() => {
+    undoFlashTimer = undefined;
+    if (editor) setUndoFlash(editor.view, []);
+  }, 1800);
 }
 
 /* ------------------------------------------------------------------ *
@@ -745,12 +788,17 @@ const searchPanel = createSearchPanel({
     editor.view.dispatch(tr);
     // 滚动自己算：面板持有焦点时 ProseMirror 不会同步 DOM 选区
     // （`editorOwnsSelection` 为 false），`scrollIntoView` 也就不会由它触发。
-    const coords = editor.view.coordsAtPos(range.from);
-    const hostRect = editorHost.getBoundingClientRect();
-    if (coords && hostRect.height > 0 && coords.top < hostRect.top + 40) {
-      editorHost.scrollTop += coords.top - hostRect.top - 40;
-    } else if (coords && hostRect.height > 0 && coords.bottom > hostRect.bottom - 40) {
-      editorHost.scrollTop += coords.bottom - hostRect.bottom + 40;
+    //
+    // 命中一律居中，而不是「快出屏了才挪一点」。原先的逻辑只在距边缘 40px 以内时
+    // 滚动，于是「离边缘还差一点点」的命中完全不滚——用户在屏幕上看不到它，报的就
+    // 是「有时候屏幕中找不到」。居中也比贴边更好找：眼睛自然落在屏幕中间。
+    // 取 `from` 与 `to` 两端的中点，跨行命中也能落在正中。
+    const start = editor.view.coordsAtPos(range.from);
+    const end = editor.view.coordsAtPos(range.to);
+    if (start && end) {
+      scrollToCenterY(editorHost, (start.top + end.bottom) / 2, 'auto');
+    } else if (start) {
+      scrollToCenterY(editorHost, (start.top + start.bottom) / 2, 'auto');
     }
   },
   replace: (matches, replacement, flags) => {
@@ -1483,6 +1531,13 @@ editor = createEditor(editorHost, { mermaidTheme: options.mermaidTheme, mermaidL
 
 editor.on('selectionUpdate', persistPresentationState);
 editor.on('transaction', persistPresentationState);
+// 撤销/重做后，把刚改动的那一段居中并闪一下高亮。挂在事务上而不是挂在
+// Ctrl+Z 的 keydown 上：菜单、命令面板、系统「撤销」输入法事件走的都是
+// prosemirror-history 的同一个命令，事务是它们唯一的共同落点。
+editor.on('transaction', ({ transaction }) => {
+  if (!isHistoryTransaction(transaction)) return;
+  showUndoChange(transaction);
+});
 // 编辑器就绪后再建工具栏：TYPORA_BINDINGS / editor 都已初始化（模块提升顺序，
 // 见 buildToolbarGroups 注释），避免加载期 "Cannot read properties of undefined"。
 setupToolbar();

@@ -26,9 +26,16 @@ import { DIST, finish, report, requireEnv, withBrowser } from './lib.mjs';
 
 const format = [
   '# 标题', '',
+  // 第一处「苹果」刻意放在文档**靠下**的位置：如果它就在开头，滚动会被容器
+  // 夹在 0，于是「居中」与「不滚」两种实现结果一样，断言就测不出东西。
+  ...Array.from({ length: 12 }, (_, i) => `开头的填充段落 ${i + 1}。`, ''),
   '苹果 香蕉 苹果。', '',
   '```mermaid', 'flowchart LR', '  A[开始] --> B[结束]', '```', '',
   '$$', 'a = b', '$$', '',
+  // 这段填充是为了让文档明显长过一屏：「居中」只有在还有地方可滚时才有意义。
+  // 之前这篇只有十几个块、一屏装得下，于是「居中」与「不滚动」在结果上一样，
+  // 断言能过，但什么都没验证到。900px 高的窗口里要撑到 3 屏以上才够。
+  ...Array.from({ length: 45 }, (_, i) => `填充段落 ${i + 1}，用来把文档撑到一屏以上。`, ''),
   '再来一个苹果。', '',
 ].join('\n');
 
@@ -165,20 +172,52 @@ await withBrowser({ html, width: 1100, height: 900, label: 'search-panel' }, asy
     `hitCount=${searched.hitCount} current=${searched.currentHit}`);
 
   const scrolledToFirst = await evaluate(`(() => {
-    // 第一个命中在正文第一段；它的屏幕 y 应当在滚动容器内部靠上，而不是还在屏幕外。
+    // 第一个命中在正文第一段；它应当停在滚动容器的**正中**，而不是仅仅「在视野内」。
+    // 用户 2026-12-15 报的「有时候屏幕中找不到」，正是旧逻辑「只在距边缘 40px 以内
+    // 才滚」造成的：命中可以停在屏幕外的同时被判定为「已经可见」。
     const hits = [...document.querySelectorAll('.mle-find-hit')];
     if (!hits.length) return 'no-hit';
     const host = document.querySelector('.mle-host').getBoundingClientRect();
     const rect = hits[0].getBoundingClientRect();
-    return JSON.stringify({ inside: rect.top >= host.top - 2 && rect.bottom <= host.bottom + 2 });
+    const inside = rect.top >= host.top - 2 && rect.bottom <= host.bottom + 2;
+    const offset = (rect.top + rect.bottom) / 2 - (host.top + host.bottom) / 2;
+    const hostEl = document.querySelector('.mle-host');
+    return JSON.stringify({
+      inside, offset: Math.round(offset),
+      scrollTop: hostEl.scrollTop, scrollHeight: hostEl.scrollHeight, clientHeight: hostEl.clientHeight,
+      hitTop: Math.round(rect.top - host.top), hitH: Math.round(rect.height),
+    });
   })()`);
-  failures += report('打完查询就把第一个命中滚进视野', JSON.parse(scrolledToFirst).inside === true, scrolledToFirst);
+  const firstHit = JSON.parse(scrolledToFirst);
+  failures += report('打完查询就把第一个命中滚进视野', firstHit.inside === true, scrolledToFirst);
+  failures += report(
+    '第一个命中停在屏幕中间',
+    Math.abs(firstHit.offset) <= 24,
+    `偏离中线 ${firstHit.offset}px`
+  );
 
   // ---------- 3. Enter / Shift+Enter 走命中 ----------
   await plain('Enter', 'Enter', 13, '\r');
   await new Promise(r => setTimeout(r, 250));
   const second = JSON.parse(await evaluate(STATE));
   failures += report('Enter 走到 2/3', second.count === '2/3', `count=${second.count}`);
+  // 向前推进到下一个命中时，也应当居中——否则用户按 Enter 后仍然要自己找。
+  const secondCentered = await evaluate(`(() => {
+    const current = document.querySelector('.mle-find-hit.is-current');
+    if (!current) return 'no-current';
+    const host = document.querySelector('.mle-host').getBoundingClientRect();
+    const rect = current.getBoundingClientRect();
+    const inside = rect.top >= host.top - 2 && rect.bottom <= host.bottom + 2;
+    const offset = (rect.top + rect.bottom) / 2 - (host.top + host.bottom) / 2;
+    return JSON.stringify({ inside, offset: Math.round(offset) });
+  })()`);
+  const secondHit = JSON.parse(secondCentered);
+  failures += report('Enter 之后的命中也在视野内', secondHit.inside === true, secondCentered);
+  failures += report(
+    'Enter 之后的命中同样居中',
+    Math.abs(secondHit.offset) <= 24,
+    `偏离中线 ${secondHit.offset}px`
+  );
 
   await chord('f', 'KeyF', 70, 2);
   await new Promise(r => setTimeout(r, 200));
