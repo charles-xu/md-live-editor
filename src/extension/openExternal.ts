@@ -9,6 +9,8 @@
  * 详见 `osOpenCommand` 的注释与 `test/openExternal.test.mjs` 的实测表。
  */
 import { spawn } from 'node:child_process';
+import * as path from 'node:path';
+import { resolveOpenCommand } from './fileAssociation';
 
 export interface OsOpener {
   cmd: string;
@@ -74,9 +76,23 @@ export function osOpenCommand(filePath: string, platform: string = process.platf
  * 判据只看 `spawn` 事件，**不看退出码**：`explorer.exe` 成功交接也返回非 0
  * （实测 status=1），`rundll32` 有返回 0 也有返回非 0 的情况。这是这个 API 能
  * 给出的最强信号。
+ *
+ * ── Windows 上先试「按关联直接起程序」────────────────────────────────────
+ *
+ * 走 Shell 交接（`rundll32 url.dll,FileProtocolHandler`）实测要 **4.8 秒**才见到
+ * Word 进程；按用户自己的关联直接起那个 exe 只要 **1.8~2.4 秒**。差的这 2~3 秒
+ * 全在 Shell 链路上，不在我们的代码里。解析见 `fileAssociation.ts`。
+ *
+ * 它是**加速路径**，不是替代：解析不到（没关联、注册表读不到、形状不认识）或
+ * spawn 失败，一律退回 `rundll32`——那条路一直有效，只是慢。
+ *
+ * 解析结果按扩展名缓存：同一会话里关联不会变，而一次解析要两三次 `reg.exe`
+ * （异步约 63ms）。只缓存成功结果，解析不到的下次再试（用户可能刚装好关联的
+ * 程序）。
  */
-export function openWithOs(filePath: string): Promise<boolean> {
-  const { cmd, args } = osOpenCommand(filePath);
+const resolvedCache = new Map<string, OsOpener>();
+
+async function launchDetached(cmd: string, args: string[]): Promise<boolean> {
   return new Promise<boolean>(resolve => {
     try {
       const child = spawn(cmd, args, {
@@ -95,4 +111,42 @@ export function openWithOs(filePath: string): Promise<boolean> {
       resolve(false);
     }
   });
+}
+
+/** 按扩展名解析一次关联，结果缓存。非 Windows 或解析失败返回 null。 */
+async function nativeOpenerFor(filePath: string): Promise<OsOpener | null> {
+  if (process.platform !== 'win32') return null;
+  // `extname` 而不是手切 `lastIndexOf('.')`：后者在 `D:\dir.v2\README` 这种
+  // 「目录名里带点、文件名没有扩展名」的路径上会切出 `.v2\README`。
+  const ext = path.extname(filePath).toLowerCase();
+  if (!ext) return null;
+
+  const cached = resolvedCache.get(ext);
+  if (cached) {
+    // 缓存的是「程序 + 参数模板」，文件路径每次不同，必须换进去。
+    return { cmd: cached.cmd, args: cached.args.map(a => (a === CACHED_TARGET ? filePath : a)) };
+  }
+
+  const resolved = await resolveOpenCommand(ext, CACHED_TARGET);
+  if (!resolved) return null;
+  resolvedCache.set(ext, { cmd: resolved.exe, args: resolved.args });
+  return { cmd: resolved.exe, args: resolved.args.map(a => (a === CACHED_TARGET ? filePath : a)) };
+}
+
+/** 占位符：解析与缓存都以它代替真实路径，取用时再换回来。 */
+const CACHED_TARGET = '\u0000__TARGET__';
+
+export async function openWithOs(filePath: string): Promise<boolean> {
+  // ① 加速路径：关联里那个程序。
+  let native: OsOpener | null = null;
+  try {
+    native = await nativeOpenerFor(filePath);
+  } catch {
+    native = null;
+  }
+  if (native && (await launchDetached(native.cmd, native.args))) return true;
+
+  // ② 老路：Shell 交接。它一直有效，只是慢。
+  const { cmd, args } = osOpenCommand(filePath);
+  return launchDetached(cmd, args);
 }

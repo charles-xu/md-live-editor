@@ -16,11 +16,9 @@ import { showDiagramViewer } from './diagramViewer';
 import { sanitizeSvg } from './svgSanitize';
 import {
   buildSourceBar,
+  createSourcePanel,
   editingSourceCount,
-  registerSourceEdit,
   sourceEditEscapePlugin,
-  unregisterSourceEdit,
-  type SourceEditEntry,
 } from './sourceEdit';
 
 export interface MermaidRenderOptions {
@@ -279,7 +277,11 @@ export const Mermaid = Node.create<MermaidOptions>({
       dom.append(preview, source);
 
       /**
-       * 行号跟着源码走。写在 `setMode` 与 `update` 都会经过的地方，避免两处各
+       * 面板的开合状态。开合、class 切换、登记表挂摘都交给 `createSourcePanel`，
+       * 与公式面板共用同一份——两处各写一套时，「关闭时要先记下**旧**状态」这条
+       * 约束在其中一处会被忘掉，于是 Esc 默默丢掉用户的修改。
+       *
+       * 行号跟着源码走。写在 `onEnter` 与 `update` 都会经过的地方，避免两处各
        * 自维护一份「什么时候该刷新」。
        *
        * 数的是**节点文本**而不是 `code.textContent`：`update` 在 ProseMirror
@@ -299,40 +301,35 @@ export const Mermaid = Node.create<MermaidOptions>({
       refreshLineNumbers();
 
       /**
-       * 当前这个 NodeView 的登记项（只在编辑态挂在表里）。见 `sourceEdit.ts`
-       * 的注释：Esc 走登记表而不是挂在 `dom` 上，因为事件到不了 `dom`。
+       * 当前这个 NodeView 的面板。见 `sourceEdit.ts`：Esc 走登记表而不是挂在
+       * `dom` 上，因为事件到不了 `dom`。
        */
-      const self: SourceEditEntry = {
+      const panel = createSourcePanel({
+        root: dom,
         kind: 'mermaid',
         view: props.editor.view,
         getPos: () => props.getPos(),
         nodeSize: () => currentNode.nodeSize,
-        close: () => setMode(false),
-      };
-
-      const setMode = (editing: boolean): void => {
-        // 只在**状态真的变了**的时候动光标。渲染失败的分支也会调 `setMode(true)`
-        // （见下面 catch 里那句「出错时自动展开源码」），而用户改源码的绝大多数中间
-        // 状态都是语法非法的 —— 一律把光标搬到源码末尾，用户看到的就是「打一个字就
-        // 跳到结尾」。实测（scripts/probe/search-panel.mjs）：在源码中间敲一个让图
-        // 非法的字符，光标从 22 跳到 31（= 末尾）。
-        const wasEditing = dom.classList.contains('is-editing');
-        dom.classList.toggle('is-editing', editing);
-        dom.classList.toggle('is-preview', !editing);
-        if (editing) {
-          registerSourceEdit(self);
+        onEnter: wasEditing => {
           // 展开时把行号对齐到**当前**源码（可能刚被外部改过）。
           refreshLineNumbers();
-        } else {
-          unregisterSourceEdit(self);
-        }
-        if (!editing || wasEditing) return;
-        // 双击后光标直接落在源码末尾，接着写就行。
-        const pos = props.getPos();
-        if (typeof pos === 'number') {
-          props.editor.commands.setTextSelection(pos + currentNode.nodeSize - 1);
-        }
-        props.editor.commands.focus();
+          // 只在**状态真的变了**的时候动光标。渲染失败的分支每敲一个字都会调
+          // `open()`（见下面 catch 里那句「出错时自动展开源码」），而用户改源码
+          // 的绝大多数中间状态都是语法非法的 —— 一律把光标搬到源码末尾，用户看到
+          // 的就是「打一个字就跳到结尾」。实测（scripts/probe/search-panel.mjs）：
+          // 在源码中间敲一个让图非法的字符，光标从 22 跳到 31（= 末尾）。
+          if (wasEditing) return;
+          // 双击后光标直接落在源码末尾，接着写就行。
+          const pos = props.getPos();
+          if (typeof pos === 'number') {
+            props.editor.commands.setTextSelection(pos + currentNode.nodeSize - 1);
+          }
+          props.editor.commands.focus();
+        },
+      });
+      const setMode = (editing: boolean): void => {
+        if (editing) panel.open();
+        else panel.close();
       };
 
       const sourceText = () => currentNode.textContent;
@@ -560,7 +557,7 @@ export const Mermaid = Node.create<MermaidOptions>({
           // 登记项必须一起摘掉：NodeView 没了却留在表里，Esc 会去关一个已经不存在的
           // 图（`getPos()` 返回 undefined、`close()` 改的是脱离文档的 DOM），
           // 从用户的角度就是「按 Esc 没反应」。
-          unregisterSourceEdit(self);
+          panel.destroy();
           preview.removeEventListener('mousedown', onPreviewMouseDown);
           preview.removeEventListener('dblclick', onDblClick);
           source.removeEventListener('dblclick', onDblClick);

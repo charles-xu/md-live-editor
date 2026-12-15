@@ -35,6 +35,28 @@ import {
 } from './templateLocations';
 import { applyNumbering, numberedScratchPath, type NumberingMode } from './numbering';
 import { openWithOs } from './openExternal';
+import {
+  exportBlocker,
+  flushAndSave,
+  performExport,
+  runScript,
+  scriptsDirFor,
+  type ExportOutcome,
+} from './docxPipeline';
+import {
+  REMEMBER_KEY,
+  type DocxSettings,
+  type ExportChoices,
+  type ExportDialogChannel,
+  type Remembered,
+} from './docxShared';
+import {
+  createTemplateFromSource,
+  readSettings,
+  readTemplateLibraries,
+  readTemplates,
+  removeTemplate,
+} from './docxTemplates';
 import type {
   ExportBlocker,
   ExportDialogMessage,
@@ -42,188 +64,6 @@ import type {
   ExportNewTemplateDraft,
   HostToWebview,
 } from '../shared/protocol';
-
-/** The provider half the dialog needs: push to a live view, receive its messages. */
-export interface ExportDialogChannel {
-  postToLiveView(uri: vscode.Uri, message: HostToWebview): boolean;
-  setExportDialogHandler(
-    handler: (document: vscode.TextDocument, post: (message: HostToWebview) => void, message: ExportDialogMessage) => Promise<void> | void
-  ): void;
-  ensureLiveView(uri: vscode.Uri): Promise<boolean>;
-}
-
-export interface DocxSettings {
-  skillPath: string;
-  /** Global library: shared by every project. New templates default here. */
-  globalTemplateFolder: string;
-  /** Workspace library; null when no folder is open. */
-  projectTemplateFolder: string | null;
-  /** Default template key (`scope:name`); the dialog can override it. */
-  defaultTemplate: string;
-  toc: boolean;
-  /** 目录层级；`0` = 没设过 → 用模板档案里的 `toc.depth`。 */
-  tocDepth: number;
-  /**
-   * 页面尺寸；`''` = 没设过 → **让模板说话**（不选模板时才落到 A4）。
-   *
-   * 为什么默认值是空串而不是 `'a4'`：`get()` 会把「用户选了 a4」和「没人动过、默认就是
-   * a4」压成同一个值，于是调用方只能无条件传 `--page=a4`，反过来把模板档案里的页面
-   * 设置盖掉。空串 = 未设置，是整套版式设置共用的哨兵值（margins / tocDepth / 字体字号同此）。
-   */
-  page: 'a4' | 'letter' | '';
-  margins: string;
-  /**
-   * 正文字体与字号：**覆盖**模板档案里的同名值（空 / 0 = 不覆盖）。
-   *
-   * 为什么是覆盖而不是「档案没写才用」：档案里的 fontEastAsia / sizeHalfPt 永远有值
-   * （抽取时就兜底），「档案没写才用设置」对这些字段是空转。详见 README §5.2 与
-   * lib/style-override.mjs 的说明。
-   */
-  bodyFontEastAsia: string;
-  bodyFontLatin: string;
-  headingFontEastAsia: string;
-  /** 正文字号（半磅）：21=五号、24=小四；0 = 不覆盖。 */
-  bodySizeHalfPt: number;
-  /**
-   * Default check state of the dialog's 章节自动编码 box. There is no `ask`
-   * value: it had no implementation and behaved exactly like `auto`.
-   */
-  numbering: 'off' | 'auto';
-  /** The extension install location; the bundled docx pipeline lives under it. */
-  extensionUriFsPath: string;
-}
-
-export function readSettings(
-  documentUri?: vscode.Uri,
-  extensionUri?: vscode.Uri,
-  globalStorageUri?: vscode.Uri,
-): DocxSettings {
-  const cfg = vscode.workspace.getConfiguration('mdLive.docx');
-  const anchor = documentUri ?? vscode.window.activeTextEditor?.document.uri;
-  const base = anchor ? vscode.workspace.getWorkspaceFolder(anchor) : undefined;
-  // 两套模板库：
-  //   - 全局库（globalStorage 下）= 所有项目共享，新建模板默认落这里；
-  //   - 项目库（工作区里的 .mdlive/templates）= 跟仓库进 git，供团队共用。
-  // 旧设置 mdLive.docx.templateFolder 仍是「项目库」的目录名，保持兼容。
-  const projectFolder = cfg.get<string>('templateFolder', DEFAULT_TEMPLATE_FOLDER);
-  const globalFolder = cfg.get<string>('globalTemplateFolder', '');
-  return {
-    skillPath: cfg.get<string>('skillPath', ''),
-    globalTemplateFolder: globalTemplateFolder(globalStorageUri?.fsPath, globalFolder),
-    projectTemplateFolder: projectTemplateFolder(projectFolder, base?.uri.fsPath),
-    defaultTemplate: cfg.get<string>('defaultTemplate', ''),
-    toc: cfg.get<boolean>('toc', false),
-    tocDepth: cfg.get<number>('tocDepth', 0),
-    // ⚠️ 所有「版式」设置统一口径：**空串 / 0 = 没设过**，一律不传给管线。
-    //
-    // package.json 里这些项的 default 就是空串 / 0（不是 a4 / 3 这种真值）。这是刻意的：
-    // 若默认值是真值，get() 读到的永远非空，调用方只能无条件传参，就会盖掉模板档案
-    // —— 这正是 page 曾经默认 a4 时的 bug。用「空 = 未设置」这一个机制贯穿全部，
-    // 不再需要 inspect() 区分「用户设成了 a4」与「默认是 a4」（默认已经不是 a4 了）。
-    //
-    // 判定与传参见 docxCore.buildMd2DocxArgs；不变量测试在 test/docxCore.test.mjs。
-    page: cfg.get<string>('page', '') as DocxSettings['page'],
-    margins: cfg.get<string>('margins', ''),
-    bodyFontEastAsia: cfg.get<string>('bodyFontEastAsia', ''),
-    bodyFontLatin: cfg.get<string>('bodyFontLatin', ''),
-    headingFontEastAsia: cfg.get<string>('headingFontEastAsia', ''),
-    bodySizeHalfPt: cfg.get<number>('bodySizeHalfPt', 0),
-    numbering: cfg.get<DocxSettings['numbering']>('numbering', 'auto'),
-    extensionUriFsPath: extensionUri?.fsPath ?? '',
-  };
-}
-
-
-/**
- * 模板库读盘：分别列出两套库，再合成对话框看到的那一份清单。
- *
- * **同名时项目库优先**：项目库里的模板是给这个仓库写的，跟着文档一起走；
- * 机器上那份全局模板只是「没更具体的东西时」的后备。合并顺序因此也是项目在前。
- *
- * 为什么不落 `os.tmpdir()`（见 templateLocations.ts 的长注释）：Windows 会清
- * TEMP，模板连同 `.page` sidecar（页眉页脚背景）会一起无声消失。
- */
-function readTemplateLibraries(settings: DocxSettings): {
-  global: TemplateInfo[];
-  project: TemplateInfo[];
-  merged: TemplateInfo[];
-  shadowed: string[];
-} {
-  const fsProbe = {
-    existsSync: (p: string) => fs.existsSync(p),
-    readdir: (p: string) => fs.readdirSync(p),
-    stat: (p: string) => fs.statSync(p),
-  };
-  const global = listTemplates(settings.globalTemplateFolder, fsProbe, 'global');
-  const project = settings.projectTemplateFolder
-    ? listTemplates(settings.projectTemplateFolder, fsProbe, 'project')
-    : [];
-  return {
-    global,
-    project,
-    merged: mergeTemplateLibraries(global, project),
-    shadowed: shadowedTemplateNames(global, project),
-  };
-}
-
-/** Backwards-compatible view: just the merged list. */
-function readTemplates(settings: DocxSettings): TemplateInfo[] {
-  return readTemplateLibraries(settings).merged;
-}
-
-/** Folder a new template is written to for the given scope. */
-function folderForScope(settings: DocxSettings, scope: TemplateScope): string | null {
-  if (scope === 'project') return settings.projectTemplateFolder;
-  return settings.globalTemplateFolder;
-}
-
-interface RunResult {
-  stdout: string;
-  stderr: string;
-  exitCode: number;
-  /** 子进程被我们杀掉了（中止或超时），不是自己退出的。 */
-  killed?: boolean;
-  timedOut?: boolean;
-}
-
-/**
- * Run a docx pipeline script through the host's own Node.
- *
- * `onStart` hands the caller the child so the dialog's 中止 can kill it. Without
- * that handle a wedged pandoc/Chrome run is unkillable and the dialog can only
- * sit there - which is what "是不是卡了" actually was.
- */
-function runScript(args: string[], cwd?: string, onStart?: (kill: () => void) => void): Promise<RunResult> {
-  return new Promise(resolve => {
-    const child = spawn(process.execPath, args, { cwd, windowsHide: true });
-    let stdout = '';
-    let stderr = '';
-    let killed = false;
-    child.stdout.on('data', chunk => {
-      stdout += String(chunk);
-    });
-    child.stderr.on('data', chunk => {
-      stderr += String(chunk);
-    });
-    onStart?.(() => {
-      killed = true;
-      child.kill();
-    });
-    child.on('error', error => {
-      onStart?.(() => {});
-      resolve({ stdout, stderr: String(error), exitCode: -1 });
-    });
-    child.on('close', code => resolve({ stdout, stderr, exitCode: code ?? -1, killed }));
-  });
-}
-
-/**
- * pandoc presence is probed silently by `pandocAvailable()` so the export dialog
- * can show the reason instead of a modal that blocks the menu.
- */
-function pandocAvailable(): boolean {
-  return spawnSync('pandoc', ['--version'], { encoding: 'utf8', windowsHide: true }).status === 0;
-}
 
 /**
  * Resolve the document to export.
@@ -250,20 +90,6 @@ function resolveDocument(explicit?: vscode.Uri | vscode.TextDocument): vscode.Te
 }
 
 /**
- * Push the renderer's queued edits into the TextDocument, then save if dirty.
- * This is the SINGLE save point for export: `flush` is a pure renderer-drain
- * (provider.flush), and the actual TextDocument.save stays here so there cannot
- * be two places on the export path deciding when to save.
- */
-async function flushAndSave(document: vscode.TextDocument, flush: (uri: vscode.Uri) => Promise<void>): Promise<void> {
-  await flush(document.uri);
-  if (document.isDirty) {
-    const saved = await document.save();
-    if (!saved) throw new Error('文档保存失败,无法导出');
-  }
-}
-
-/**
  * Step 1 of 新建模板: the source DOCX.
  *
  * This one stays a native dialog - it is the OS file picker, centred on screen,
@@ -287,88 +113,6 @@ function suggestedTemplateName(sourceDocx: string): string {
   // The name becomes a file name, so a source called "报告(1).docx" would
   // otherwise prefill something the validator rejects.
   return validateTemplateName(stem) ? '模板' : stem;
-}
-
-/**
- * Step 2 of 新建模板: extract the style profile from a chosen DOCX.
- *
- * Returns the reason instead of throwing when it fails, because the dialog
- * shows that reason inline; the standalone command shows it as an error toast.
- */
-async function createTemplateFromSource(
-  settings: DocxSettings,
-  sourceDocx: string,
-  name: string,
-  scope: TemplateScope
-): Promise<{ template: TemplateInfo | null; error: string }> {
-  const invalid = validateTemplateName(name);
-  if (invalid) return { template: null, error: invalid };
-
-  const folder = folderForScope(settings, scope);
-  if (!folder) {
-    return { template: null, error: '当前没有打开工作区，无法保存到项目模板库。请改用「全局」，或先打开一个文件夹。' };
-  }
-  // 同名模板的处理必须分两种：
-  //   - 在**另一套库**里重名：合并清单只能显示一份，而**项目库优先**，所以
-  //     写进全局库的同名模板永远轮不到 —— 等于创建一个看不见的文件，
-  //     删除时也选不到它。直接拒绝，让用户改名。
-  //   - 在**同一套库**里重名：那是覆盖，会连 `.page` sidecar 一起替换，必须问。
-  const libraries = readTemplateLibraries(settings);
-  const sameScope = (scope === 'global' ? libraries.global : libraries.project).find(
-    template => template.name === name
-  );
-  const otherScope = (scope === 'global' ? libraries.project : libraries.global).find(
-    template => template.name === name
-  );
-  // Only ONE direction is a problem: a new GLOBAL template whose name is taken
-  // by a project one would never be listed (project wins the merge), so that
-  // file would be invisible and undeletable. A new PROJECT template shadowing a
-  // global one is exactly the intended precedence, so it is allowed.
-  if (otherScope && otherScope.scope === 'project' && !sameScope) {
-    // Writing into the global library while the project one already holds the
-    // name is worse than it sounds: project wins the merge, so that global file
-    // would never be listed or exportable.
-    return {
-      template: null,
-      error: `已有项目模板「${name}」。项目库优先，写进全局库的同名模板不会被列出。请换个名字，或先删除原来那个。`,
-    };
-  }
-  if (sameScope) {
-    const confirm = await vscode.window.showWarningMessage(
-      `模板「${name}」已存在，继续会覆盖它（含页眉页脚 sidecar）。`,
-      { modal: true },
-      '覆盖'
-    );
-    if (confirm !== '覆盖') return { template: null, error: '已取消：模板未被覆盖。' };
-  }
-
-  const scriptsDir = findSkillScripts(settings.skillPath, os.homedir(), { existsSync: p => fs.existsSync(p) }, settings.extensionUriFsPath)?.scriptsDir;
-  if (!scriptsDir) return { template: null, error: '找不到 docx 管线脚本（resources/docx-pipeline），无法抽取模板。请重装扩展。' };
-
-  await fs.promises.mkdir(folder, { recursive: true });
-  const profileOut = path.join(folder, `${name}.style.json`);
-
-  const result = await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Notification, title: `正在从 DOCX 抽取模板「${name}」（${scope === 'global' ? '全局' : '项目'}）…` },
-    () => runScript(buildExtractStyleArgs({ scriptsDir, sourceDocx, profileOut }))
-  );
-
-  if (result.exitCode !== 0 || !fs.existsSync(profileOut)) {
-    const detail = (result.stderr || result.stdout).slice(0, 400);
-    return {
-      template: null,
-      error: result.killed
-        ? '抽取已中止。'
-        : `模板「${name}」创建失败。${detail}`,
-    };
-  }
-
-  const hasFurniture = fs.existsSync(path.join(folder, `${name}.page`));
-  const template = readTemplates(settings).find(item => item.name === name) ?? null;
-  return {
-    template,
-    error: hasFurniture ? '' : '未检出页眉页脚（源 Word 里可能就没有）。',
-  };
 }
 
 /**
@@ -429,13 +173,6 @@ async function deleteTemplate(settings: DocxSettings): Promise<void> {
   if (!picked) return;
   await removeTemplate(settings, picked.key);
 }
-
-interface Remembered {
-  templateName: string | null;
-  numbering: NumberingMode;
-}
-
-const REMEMBER_KEY = 'mdLive.docx.lastChoices';
 
 /**
  * Open the exported file in whatever application owns `.docx`.
@@ -541,31 +278,8 @@ async function announce(outcome: ExportOutcome): Promise<void> {
  * dialog frozen on "正在导出…" after the document was already written - the
  * "导出确认后没反应，是不是卡了" complaint.
  */
-interface ExportOutcome {
-  ok: boolean;
-  /** 文件是否真的落盘了（中止/失败时可能没有）。 */
-  produced: boolean;
-  output: vscode.Uri;
-  report?: ExportReport;
-  lines: string[];
-  problems: string[];
-  /** 给对话框就地显示的一行错因。 */
-  failure?: string;
-  cancelled?: boolean;
-}
-
-/**
- * Choices the user makes per export. Everything else (`mdLive.docx.*` settings)
- * is a default that the dialog shows and lets them override in place.
- */
-export interface ExportChoices {
-  template: TemplateInfo | null;
-  numbering: NumberingMode;
-  output: vscode.Uri;
-}
-
 /** What the webview dialog needs to draw itself. The host stays authoritative. */
-export function buildDialogState(
+function buildDialogState(
   document: vscode.TextDocument,
   settings: DocxSettings,
   last: Remembered | null,
@@ -621,16 +335,6 @@ function resolveRememberedTemplate(settings: DocxSettings, remembered: string | 
   );
 }
 
-/**
- * 这个模板**应该**带页眉页脚吗？用于区分「注入失败」与「本来就没有」。
- *
- * `.page` sidecar 目录是家具的实际载体（`hasFurniture` 就是在检测它）。没有它
- * 就等于「这份模板没有家具」，导出后 `pageFurniture: null` 是正确结果。
- */
-function templateHasFurniture(template: TemplateInfo | null): boolean {
-  return template != null && template.hasFurniture === true;
-}
-
 function furnitureTags(template: TemplateInfo): string[] {
   if (!template.hasFurniture) return [];
   // The sidecar is what actually carries the furniture; report it honestly so a
@@ -655,179 +359,11 @@ export function registerDocxCommands(
     void context.globalState.update(REMEMBER_KEY, value);
   };
 
-  /**
-   * The pipeline, with no UI in it. Every entry point (the dialog, "re-export")
-   * funnels through here so the failure messages stay identical.
-   *
-   * `report(label)` feeds the dialog's stage line; `onStart` hands it the kill
-   * switch. Neither is required - the standalone command passes nothing.
-   */
-  async function performExport(
-    document: vscode.TextDocument,
-    settings: DocxSettings,
-    scriptsDir: string,
-    choices: ExportChoices,
-    report?: (label: string) => void,
-    onStart?: (kill: () => void) => void
-  ): Promise<ExportOutcome> {
-    const { template, numbering, output } = choices;
-    const outcome = (over: Partial<ExportOutcome>): ExportOutcome => ({
-      ok: false,
-      produced: false,
-      output,
-      lines: [],
-      problems: [],
-      ...over,
-    });
-
-    report?.('保存文档');
-    try {
-      await flushAndSave(document, flush);
-    } catch (error) {
-      const message = `导出前保存失败 — ${error instanceof Error ? error.message : String(error)}`;
-      void vscode.window.showErrorMessage(`Markdown Live: ${message}`);
-      return outcome({ failure: message });
-    }
-
-    const numbered = applyNumbering(document.getText(), numbering);
-    let exportSource = document.uri.fsPath;
-    let scratch: string | null = null;
-    if (numbered.changed) {
-      report?.('生成编号副本');
-      scratch = numberedScratchPath(document.uri.fsPath);
-      try {
-        await fs.promises.writeFile(scratch, numbered.markdown, 'utf8');
-        exportSource = scratch;
-      } catch (error) {
-        const message = `无法写入编号副本 — ${error instanceof Error ? error.message : String(error)}`;
-        void vscode.window.showErrorMessage(`Markdown Live: ${message}`);
-        return outcome({ failure: message });
-      }
-    }
-
-    const args = buildMd2DocxArgs({
-      scriptsDir,
-      markdownPath: exportSource,
-      outputDocx: output.fsPath,
-      profilePath: template?.profilePath ?? null,
-      toc: settings.toc,
-      tocDepth: settings.tocDepth,
-      page: settings.page,
-      margins: settings.margins || undefined,
-      bodyFontEastAsia: settings.bodyFontEastAsia,
-      bodyFontLatin: settings.bodyFontLatin,
-      headingFontEastAsia: settings.headingFontEastAsia,
-      bodySizeHalfPt: settings.bodySizeHalfPt,
-    });
-
-    report?.('调用导出脚本（pandoc + 图片）');
-    const result = await vscode.window.withProgress(
-      {
-        location: vscode.ProgressLocation.Notification,
-        title: `正在导出 DOCX → ${path.basename(output.fsPath)}${template ? `(模板:${template.name})` : '(默认模板)'}…`,
-        cancellable: false,
-      },
-      async () => {
-        try {
-          return await runScript(args, path.dirname(document.uri.fsPath), kill => {
-            onStart?.(kill);
-            // md2docx echoes the pandoc command line before it runs it; that is
-            // the long part, so say so instead of leaving a static label.
-            report?.(template ? 'pandoc 生成 Word + 注入页眉页脚' : 'pandoc 生成 Word');
-          });
-        } finally {
-          if (scratch) await fs.promises.rm(scratch, { force: true });
-        }
-      }
-    );
-
-    if (result.killed) {
-      return outcome({
-        cancelled: true,
-        produced: fs.existsSync(output.fsPath),
-        failure: '导出已中止。',
-      });
-    }
-
-    const parsed = parseExportReport(result.stdout, result.stderr, result.exitCode, output.fsPath);
-    if (!fs.existsSync(output.fsPath)) {
-      const detail = (parsed.stderr || result.stderr || result.stdout).slice(0, 600);
-      return outcome({
-        failure: `导出失败，没有生成文件。${detail ? `\n${detail}` : ''}`,
-      });
-    }
-
-    const furniture = parsed.furniture;
-    // 「该有家具吗」由模板自己答：有 .page sidecar（或家用提示里标了页眉/页脚/背景）
-    // 才期待注入。从一份干净 docx 建的模板没有 sidecar，报告里 pageFurniture 是 null，
-    // 以前会被判成「页眉页脚没有正确注入」——一个合法模板被当成坏成品。
-    const furnitureProblems = checkFurniture(parsed, template !== null, templateHasFurniture(template));
-    const lines = [
-      template ? `模板「${template.name}」` : '默认模板',
-      numbered.changed ? `编号 ${numbered.numbered} 个标题` : '未加编号',
-      numbered.alreadyNumbered > 0 ? `跳过已编号 ${numbered.alreadyNumbered} 个` : '',
-      furniture?.applied
-        ? `页眉 ${furniture.headers?.length ?? 0} · 页脚 ${furniture.footers?.length ?? 0} · 背景${furniture.background ? '已应用' : '无'}`
-        : '',
-      parsed.pageBreaks ? `分页符 ${parsed.pageBreaks} 处` : '',
-    ].filter(Boolean);
-
-    if (furnitureProblems.length > 0) {
-      // 选了模板却没注入家具 = 成品是错的，不是提示。
-      return outcome({
-        produced: true,
-        report: parsed,
-        lines,
-        failure: `已导出到 ${output.fsPath}，但模板的页眉页脚没有正确注入：${furnitureProblems.join(';')}`,
-      });
-    }
-
-    return outcome({
-      ok: true,
-      produced: true,
-      report: parsed,
-      lines,
-      problems: [...(parsed.warnings ?? []), ...compareCounts(parsed)],
-    });
-  }
-
-  /** Guard shared by every entry point: the docx pipeline scripts and pandoc must exist. */
-  function scriptsDirFor(settings: DocxSettings): string | null {
-    return findSkillScripts(settings.skillPath, os.homedir(), { existsSync: p => fs.existsSync(p) }, settings.extensionUriFsPath)?.scriptsDir ?? null;
-  }
-
-  /**
-   * Why export cannot run, or null. Silent (no modal): the dialog replaces its
-   * whole form with this, because a selectable form whose submit button lies is
-   * worse than an install prompt.
-   */
-  function blocker(settings: DocxSettings): ExportBlocker | null {
-    if (!scriptsDirFor(settings)) {
-      return {
-        kind: 'skill',
-        title: '内置 docx 管线缺失',
-        detail:
-          '导出脚本应该随扩展自带（resources/docx-pipeline）。找不到说明安装损坏，请重装扩展，或用下方设置指到自定义的脚本目录。',
-        setting: 'mdLive.docx.skillPath',
-      };
-    }
-    if (!pandocAvailable()) {
-      return {
-        kind: 'pandoc',
-        title: '未安装 pandoc 3.x',
-        detail: 'pandoc 是生成 Word 的唯一可靠通道，PATH 里找不到它就无法导出。',
-        command: 'winget install --id JohnMacFarlane.Pandoc',
-        url: 'https://pandoc.org/installing.html',
-      };
-    }
-    return null;
-  }
-
   /* ------------------------------------------------------- webview dialog */
 
   async function openDialog(document: vscode.TextDocument): Promise<void> {
     const settings = readSettings(document.uri, context.extensionUri, context.globalStorageUri);
-    const blocked = blocker(settings) ?? undefined;
+    const blocked = (await exportBlocker(settings)) ?? undefined;
     const state: ExportDialogState = {
       ...buildDialogState(document, settings, remembered(), bumpRevision(document.uri.toString())),
       blocked,
@@ -981,7 +517,11 @@ export function registerDocxCommands(
     const values = message.values;
     // Blocked is re-checked here: the environment can change while the dialog is
     // open, and the form should not even have been shown then.
-    const blockedNow = blocker(settings);
+    //
+    // 一次就够：`exportBlocker` 已经把「脚本在不在」和「pandoc 通不通」都问了。
+    // 这里原来还单独再问一遍 `scriptsDirFor` 与 `pandocAvailable`，后者是同步
+    // `spawnSync`（实测 70~160ms），于是按一次「导出」扩展宿主会白卡两次。
+    const blockedNow = await exportBlocker(settings);
     if (blockedNow) {
       post({ type: 'export.dialog.result', ok: false, message: `${blockedNow.title}，无法导出。` });
       return;
@@ -990,15 +530,9 @@ export function registerDocxCommands(
       post({ type: 'export.dialog.result', ok: false, message: '请填写输出文件路径。' });
       return;
     }
-    // Re-checked here: the environment can change between opening the dialog and
-    // pressing 导出, and the dialog must not pretend a run happened.
     const scriptsDir = scriptsDirFor(settings);
     if (!scriptsDir) {
       post({ type: 'export.dialog.result', ok: false, message: 'docx 管线脚本仍找不到，无法导出。' });
-      return;
-    }
-    if (!pandocAvailable()) {
-      post({ type: 'export.dialog.result', ok: false, message: 'pandoc 仍未安装，无法生成 Word。' });
       return;
     }
     const output = vscode.Uri.file(values.outputPath);
@@ -1009,18 +543,19 @@ export function registerDocxCommands(
     post({ type: 'export.dialog.busy', busy: true, label: '正在导出…' });
     let outcome: ExportOutcome;
     try {
-      outcome = await performExport(
+      outcome = await performExport({
         document,
         settings,
         scriptsDir,
-        {
+        choices: {
           template: resolveTemplateByKey(settings, values.templateKey),
           numbering: values.numbering,
           output,
         },
-        label => post({ type: 'export.dialog.progress', label }),
-        stop => kill.add(stop)
-      );
+        flush,
+        report: label => post({ type: 'export.dialog.progress', label }),
+        onStart: stop => kill.add(stop),
+      });
     } catch (error) {
       outcome = {
         ok: false,
@@ -1066,7 +601,7 @@ export function registerDocxCommands(
     const settings = readSettings(document.uri, context.extensionUri, context.globalStorageUri);
     const scriptsDir = scriptsDirFor(settings);
     if (!scriptsDir) {
-      const blocked = blocker(settings);
+      const blocked = await exportBlocker(settings);
       void vscode.window.showErrorMessage(`Markdown Live: 无法导出 Word — ${blocked?.title ?? '依赖缺失'}`);
       return;
     }
@@ -1083,10 +618,16 @@ export function registerDocxCommands(
     });
     if (!output) return;
 
-    const outcome = await performExport(document, settings, scriptsDir, {
-      template: resolveRememberedTemplate(settings, last.templateName),
-      numbering: last.numbering,
-      output,
+    const outcome = await performExport({
+      document,
+      settings,
+      scriptsDir,
+      choices: {
+        template: resolveRememberedTemplate(settings, last.templateName),
+        numbering: last.numbering,
+        output,
+      },
+      flush,
     });
     // 没有对话框要收，这里可以直接等通知。
     if (outcome.failure) void vscode.window.showErrorMessage(`Markdown Live: ${outcome.failure}`);
@@ -1182,28 +723,4 @@ export function registerDocxCommands(
   );
 }
 
-/**
- * Delete one template, addressed by its `scope:name` key.
- *
- * The key is what makes 删除 hit the file the user was looking at: the merged
- * listing drops a GLOBAL template shadowed by a project one, so a name-only
- * lookup could resolve to a file that is not even in the list.
- */
-async function removeTemplate(settings: DocxSettings, key: string): Promise<void> {
-  const target = readTemplates(settings).find(template => templateKey(template) === key);
-  if (!target) {
-    const parsed = parseTemplateKey(key);
-    void vscode.window.showInformationMessage(`模板「${parsed?.name ?? key}」已经不在了。`);
-    return;
-  }
-  const where = target.scope === 'global' ? '全局' : '项目';
-  const confirm = await vscode.window.showWarningMessage(
-    `删除${where}模板「${target.name}」?它的 .style.json 与 .page 目录都会移除。`,
-    { modal: true },
-    '删除'
-  );
-  if (confirm !== '删除') return;
-  await fs.promises.rm(target.profilePath, { force: true });
-  if (target.pageDir) await fs.promises.rm(target.pageDir, { recursive: true, force: true });
-  void vscode.window.showInformationMessage(`模板「${target.name}」已删除。`);
-}
+

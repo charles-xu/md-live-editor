@@ -33,11 +33,10 @@ import { isKatexReady, listenForKatexReady, renderKatexIfReady } from './deferre
 import { applyPatchToField, indentLines, indentWidthFor, insertTextAt, newlineIndentAt, outdentLines } from '../sourceIndent';
 import {
   buildSourceBar,
+  createSourcePanel,
   editingSourceCount,
-  registerSourceEdit,
   sourceEditEscapePlugin,
-  unregisterSourceEdit,
-  type SourceEditEntry,
+  type SourcePanel,
 } from './sourceEdit';
 
 export interface MathCallbacks {
@@ -368,15 +367,14 @@ function createMathNode(variant: Variant, options: MathOptions): Node<any, any> 
         let input: HTMLTextAreaElement | null = null;
         let enterEdit: (() => void) | null = null;
         /** Hoisted out of the block-only branch: `destroy` has to unregister it. */
-        let self: SourceEditEntry | null = null;
-        let panel: HTMLElement | null = null;
+        let self: SourcePanel | null = null;
+        let sourceEl: HTMLElement | null = null;
 
         if (variant.kind === 'block') {
           wrapper.classList.add('is-preview');
-          panel = document.createElement('div');
-          panel.className = 'mle-math-source';
+          sourceEl = document.createElement('div');
+          sourceEl.className = 'mle-math-source';
 
-          let editing = false;
           /**
            * Live preview from the TEXTAREA's value, not from the node: the node
            * is only updated when editing ends, so a keystroke does not become an
@@ -394,25 +392,33 @@ function createMathNode(variant: Variant, options: MathOptions): Node<any, any> 
               editor.view.state.tr.setNodeMarkup(pos, undefined, { ...current.attrs, latex: next })
             );
           };
-          const setMode = (next: boolean): void => {
-            // Capture BEFORE flipping the flag: `commit` must still run when
-            // closing, and a guard that reads `editing` would already see false
-            // and drop the user's change on the floor (that is exactly what the
-            // first version did - Esc silently discarded the edit).
-            const wasEditing = editing;
-            editing = next;
-            wrapper.classList.toggle('is-editing', next);
-            wrapper.classList.toggle('is-preview', !next);
-            if (next) {
-              registerSourceEdit(entry);
+          const panel = createSourcePanel({
+            root: wrapper,
+            kind: 'math',
+            view: editor.view,
+            getPos: () => getPos() as number | undefined,
+            nodeSize: () => current.nodeSize,
+            onEnter: wasEditing => {
+              // Only on a REAL open. Re-seeding on a repeat would overwrite
+              // whatever the user has already typed into the textarea with the
+              // node's (still old) LaTeX.
+              if (wasEditing) return;
               if (input) input.value = current.attrs.latex;
               input?.focus();
               input?.select();
-              return;
-            }
-            unregisterSourceEdit(entry);
-            if (wasEditing) commit();
-            render();
+            },
+            onLeave: wasEditing => {
+              // `wasEditing` is the state from before the flip, so the commit
+              // still runs on the way out - see `createSourcePanel`. Reading the
+              // current state here would skip it and silently drop the edit.
+              if (wasEditing) commit();
+              render();
+            },
+          });
+          self = panel;
+          const setMode = (next: boolean): void => {
+            if (next) panel.open();
+            else panel.close();
           };
           enterEdit = () => setMode(true);
 
@@ -518,17 +524,8 @@ function createMathNode(variant: Variant, options: MathOptions): Node<any, any> 
             deleteLabel: '删除公式',
           });
 
-          const entry: SourceEditEntry = {
-            kind: 'math',
-            view: editor.view,
-            getPos: () => getPos() as number | undefined,
-            nodeSize: () => current.nodeSize,
-            close: () => setMode(false),
-          };
-          self = entry;
-
-          panel!.append(bar, input);
-          wrapper.append(panel);
+          sourceEl!.append(bar, input);
+          wrapper.append(sourceEl);
         }
 
         // ---------------------------------------------------- gestures
@@ -571,7 +568,7 @@ function createMathNode(variant: Variant, options: MathOptions): Node<any, any> 
             // While the panel is open the textarea is the source of truth; the
             // document still changes underneath (the commit itself, or an
             // external write), and repainting from the node would fight it.
-            if (!wrapper.classList.contains('is-editing')) render();
+            if (!self?.isEditing()) render();
             return true;
           },
           destroy: () => {
@@ -579,7 +576,7 @@ function createMathNode(variant: Variant, options: MathOptions): Node<any, any> 
             // A destroyed NodeView must not stay registered: Esc would then try
             // to close a panel whose `getPos()` is undefined, which reads to the
             // user as "Esc does nothing".
-            if (self) unregisterSourceEdit(self);
+            self?.destroy();
           },
         };
       };

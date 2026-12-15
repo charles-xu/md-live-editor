@@ -1460,3 +1460,133 @@ Ctrl+Enter、非标题上的 Ctrl+-、非列表里的 Ctrl+]）按键**已经被
 文本选择、回车增行后行号跟着加、超长行不折行（附一条「长行确实超出面板」的对照量，
 否则这条断言什么都没验证到）。顺带在 `find-in-mermaid.mjs` 里补了「查找露出源码时
 行号仍在左侧」。
+
+### 源码面板的开合抽成一份（2026-12-15 续六十四）
+
+mermaid 与公式两个面板各写过一套「进/出编辑态要做的事」，然后**漂了**：
+
+- 公式用局部布尔 `editing`，并且**先存旧值再翻转**——关闭时 `wasEditing` 还是
+  `true`，`commit()` 才会跑。第一版没存，Esc 直接把用户的修改丢了。
+- mermaid 改成读 `dom.classList.contains('is-editing')`。它能用，但那是「向 DOM
+  问一个我们自己已经知道的事实」，而且**关闭时拿不到「关之前」的状态**。
+
+同一件事两种写法，第三种面板要是照 mermaid 抄，就会抄到会丢编辑的那一版。
+所以抽成 `createSourcePanel`（`sourceEdit.ts`），一个状态机管住：class 翻转、
+登记表挂摘、`onEnter` / `onLeave` 回调，以及「捕获翻转前状态」这条规则。
+
+`onEnter` 收到 `wasEditing`：mermaid 靠它跳过「每次渲染失败都把光标搬到源码末尾」
+（那条路径每敲一个字都会调 `open()`，实测光标从 22 跳到 31，用户看到的是
+「打一个字就跳走」）。`onLeave` 也收到 `wasEditing`：公式靠它决定要不要提交。
+
+**`destroy()` 不是 `close()`**：NodeView 被销毁时节点已经不在文档里，写回去是错的，
+所以 `destroy` 只摘登记项、不触发 `onLeave`。
+
+顺带把两处都用 `isEditing()` 取代 `classList.contains('is-editing')`（公式的
+`update` 也这么改）——状态只有一个来源。
+
+验证：typecheck 干净；**601 个测试 + 宿主 smoke 全绿**（593 + 新增 8）；
+新 `test/sourcePanel.test.mjs` 8 条——首次打开报 `wasEditing=false`、关闭报 `true`
+（就是丢编辑那条 bug 的形状）、重复 open 不重复登记也不重复搬光标、重复 close 只
+结算一次、未打开就 close 幂等、`destroy` 不提交、`destroy` 后 close 不会复活、
+两种 kind 分开计数。探针 `math-panel` / `search-panel` / `mermaid-gestures` /
+`find-in-mermaid` / `mermaid-line-numbers` 全部重跑通过。
+
+> 写测试时踩到一次：登记表是模块级的，前面用例没关的面板会漏到后面——「两种 kind
+> 分开计数」第一次读到 3 而不是 1。加了 `afterEach` 统一 `destroy()` 并断言登记表
+> 为空。这个坑本身也说明登记表是全局状态，用例之间必须自己收尾。
+
+### DOCX 命令拆成四层（2026-12-15 续六十五）
+
+`registerDocxCommands` 原来是**一个 535 行的函数**，里面同时装着：跑 pandoc 的管线、
+模板库的读写、以及所有命令与对话框的接线。三者变更的理由完全不同，却只能顺着一个
+屏幕装不下的函数往下读。
+
+拆成单向依赖的四层：
+
+| 模块 | 行数 | 职责 |
+|---|---|---|
+| `docxCommands.ts` | 729（函数 375） | 命令注册、对话框通道、公告 |
+| `docxPipeline.ts` | 254 | 跑 pandoc、解析报告、推导导出结论 |
+| `docxTemplates.ts` | 227 | 两套模板库的读写、创建/删除 |
+| `docxShared.ts` | 78 | 三者共用的类型（避免循环依赖） |
+| `docxRun.ts` | 51 | 起子进程 |
+
+依赖方向 `commands → pipeline → templates → run → core`，没有回头箭头。
+
+**拆的过程中发现并修掉一个真循环。** 模板创建要调用 `runScript`（抽样式），导出也要
+调用它，两边各自持有就形成 `docxTemplates ⇄ docxPipeline`。把 `runScript` 下沉到
+`docxRun.ts` 才解开——这正是「拆模块」比「把函数挪到别处」多出来的那一步。
+
+**为什么没有一步到位全拆。** 第一次拆完 `registerDocxCommands` 还剩 375 行：
+对话框通道处理（`handleDialog`，约 190 行）仍然在里面。它和 `liveExports`、`revisions`
+两张表以及八个消息分支耦合紧密，再拆需要把状态一起搬走；而这一层**没有任何单元测试**
+（只有 smoke 验证命令已注册 + 对话框状态），所以先停在「依赖解开、职责分明」这一步，
+把有测试保护的边界划出来。剩下的 375 行是一个内聚的命令层，不是垃圾桶。
+
+验证：typecheck 干净；**601 个测试 + 宿主 smoke 全绿**。
+
+关键的是**等价性核对**：拆完用脚本把原文件里每个函数的函数体抽出来，与拆分后的对应
+函数逐 token 比对——**21 个函数完全一致**，唯一不同的是 `registerDocxCommands` 本身
+（那正是要拆的）。这比「测试通过」更强：测试只覆盖了走的路径，比对覆盖了所有代码。
+
+> 中途踩到一次真实的险：第一次迁移 `createTemplateFromSource` 时我凭记忆重写，丢了
+> 「跨库重名拒绝」「同库重名要二次确认」「进度条与中止提示」三条逻辑，而这层没有测试
+> 会红。发现后改成**从原文件按行号整段搬运**，再用上面的比对确认一致。教训是搬代码
+> 不要重写，尤其是没有测试兜底的地方。
+
+顺带收敛了几处导出：`buildDialogState` 与 `folderForScope` 只在模块内用，去掉了
+`export`；`docxCommands` 里一个已失效的 `folderForScope` 导入也删了。
+
+### 打开导出的 Word 快 3 秒；导出按钮不再卡（2026-12-15 续六十六）
+
+用户反馈：「导出和导出完成点打开文件变慢了，检查下有优化空间没有？」
+
+先做了一件该先做的事：**确认是不是我们改慢了**。用脚本把拆分前 `openOutputFile`
+的函数体抽出来逐 token 比对——**逐字一致**。所以「打开文件」慢不是拆分造成的，
+而是它一直以来就这么慢。于是转去量它到底慢在哪。
+
+**① 打开文件：4.8 秒 → 1.7 秒。**
+
+量了四种打开方式（每种三次，数「Word 进程出现」）：
+
+| 打开方式 | 均值 |
+|---|---|
+| `rundll32 url.dll,FileProtocolHandler`（原来的） | 4839 ms |
+| `explorer.exe <path>` | 4832 ms |
+| `"…\WINWORD.EXE" /n <path>` | 1789 ms |
+
+慢的 3 秒全在 **Shell 交接链路**上，不在我们的代码里。于是改成「按用户自己的文件
+关联直接起那个程序」：
+
+```
+HKCU\...\FileExts\.docx\UserChoice → ProgId   （用户显式选过的，优先）
+HKCR\.docx 默认值                 → ProgId   （回落）
+HKCR\<ProgId>\shell\open\command  → 命令行
+```
+
+**不硬编码 WINWORD。** 别的用户可能用 WPS / LibreOffice，Store 版 Word 还在
+`WindowsApps` 沙箱里；跟着关联走，谁关联就用谁，用户换关联我们也跟着换。
+
+顺带把命令行里的 `%u` 剥掉：本机关联是 `/n "%1" /o "%u"`，实测带 `/o "%u"` 要
+2660ms、只留 `/n "%1"` 是 1789ms。`%u` 是 URL 形参，本地路径 `%1` 已经给全了。
+
+**这是加速尝试，不是替换**：解析不到、exe 不存在、spawn 失败，任何一步不行都退回
+`rundll32`——那条路一直有效，只是慢。最坏情况与改动前完全一致。解析结果按扩展名
+缓存（一次解析两三次 `reg.exe`，异步约 172ms；从第二次起只剩启动本身）。
+
+**② 点「导出」时主线程被同步阻塞两次。**
+
+`pandocAvailable()` 用的是 `spawnSync`，实测单次 71~160ms，而一次点导出会连问两次：
+`exportBlocker()` 一次，对话框的提交分支又一次。改成**异步 + 缓存成功结果**，
+第二次命中缓存；同时删掉提交分支里那次重复探测（`exportBlocker` 已经问全了）。
+
+只缓存成功：没装 pandoc 的用户装完回来，下一次点击必须能看见变化。
+
+**没改的地方。** `furnitureTags()` 每个模板要一次 `readdirSync`，看着像隐患；实测
+20 个模板合计 3.5ms，不是瓶颈，所以没动。
+
+验证：typecheck 干净；**616 个测试 + 宿主 smoke 全绿**（新增 9 条关联解析测试 +
+6 条 pandoc 探测测试）。关联解析的测试覆盖本机真实形状、WPS 形状、环境变量展开、
+缺 `%1` 时补路径、引号不闭合返回 null——这个仓库在「打开器命令形状」上已经出过两次
+真 bug（cmd 的 `\"`、explorer 的逗号），形状必须逐条钉住。端到端实测：解析 172ms
+→ Word 1499ms → 合计 1671ms。

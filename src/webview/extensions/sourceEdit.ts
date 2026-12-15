@@ -116,6 +116,103 @@ export function sourceEditEscapePlugin(): Plugin {
   });
 }
 
+export interface SourcePanelOptions {
+  /**
+   * The element the `is-editing` / `is-preview` classes go on. Both nodes use
+   * their NodeView's `dom`.
+   */
+  root: HTMLElement;
+  kind: SourceEditKind;
+  view: EditorView;
+  getPos: () => number | undefined;
+  nodeSize: () => number;
+  /**
+   * Runs AFTER the classes flip and the entry is registered. `wasEditing` says
+   * whether a panel was already open, so a caller can skip work (moving the
+   * caret, re-seeding a field) that must not repeat on a second open - the
+   * render-failure path calls `open()` on every keystroke that fails to parse.
+   */
+  onEnter?: (wasEditing: boolean) => void;
+  /**
+   * Runs after the entry leaves the registry. `wasEditing` is the state from
+   * BEFORE the flip, which is what `commit`-style cleanup needs: a guard that
+   * re-read the new state would see `false` and silently drop the user's edit
+   * (that was the first version of the math panel - Esc discarded the change).
+   */
+  onLeave?: (wasEditing: boolean) => void;
+}
+
+export interface SourcePanel {
+  /** The registry entry; pass to `editingSourceCount` / `closeSourceEdit` tests. */
+  readonly entry: SourceEditEntry;
+  isEditing(): boolean;
+  open(): void;
+  close(): void;
+  /**
+   * Drop the entry WITHOUT running `onLeave`: for a NodeView being destroyed,
+   * where committing to a node that no longer exists would be wrong. A destroyed
+   * NodeView that stayed in the registry makes Esc try to close a panel whose
+   * `getPos()` is undefined - from the user's side, "Esc does nothing".
+   */
+  destroy(): void;
+}
+
+/**
+ * The open/close state machine both source panels share.
+ *
+ * Why this is a controller and not just the two class toggles each NodeView
+ * writes for itself: the panels had drifted. Math tracked "is it open" in a
+ * local boolean and captured it before flipping (so closing could still
+ * commit); mermaid read `dom.classList.contains('is-editing')` instead. Same
+ * question, two answers - and a third panel written by copying mermaid would
+ * have inherited the version that loses edits. One implementation means the
+ * "capture before flip" rule cannot be forgotten.
+ *
+ * The local boolean, not the class, is the source of truth here for the same
+ * reason: the class is shared with CSS (`ignoreMutation` lets us touch it) and
+ * reading it back means asking the DOM what we already know.
+ */
+export function createSourcePanel(options: SourcePanelOptions): SourcePanel {
+  let editing = false;
+
+  const entry: SourceEditEntry = {
+    kind: options.kind,
+    view: options.view,
+    getPos: options.getPos,
+    nodeSize: options.nodeSize,
+    close: () => set(false),
+  };
+
+  const set = (next: boolean): void => {
+    const wasEditing = editing;
+    if (next === wasEditing) {
+      // Idempotent: a second `open()` is not a second open. Still let the caller
+      // react (mermaid re-syncs its line numbers from the node here).
+      if (next) options.onEnter?.(true);
+      return;
+    }
+    editing = next;
+    options.root.classList.toggle('is-editing', next);
+    options.root.classList.toggle('is-preview', !next);
+    if (next) registerSourceEdit(entry);
+    else unregisterSourceEdit(entry);
+    if (next) options.onEnter?.(wasEditing);
+    else options.onLeave?.(wasEditing);
+  };
+
+  return {
+    entry,
+    isEditing: () => editing,
+    open: () => set(true),
+    close: () => set(false),
+    destroy: () => {
+      if (!editing) return;
+      editing = false;
+      unregisterSourceEdit(entry);
+    },
+  };
+}
+
 export interface SourceBarOptions {
   /** Extra class for the bar, so callers can style/query their own variant. */
   className?: string;

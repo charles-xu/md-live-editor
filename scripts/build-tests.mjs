@@ -57,6 +57,9 @@ const builds = [
   { ...shared, entryPoints: ['src/webview/searchPanel.ts'], outfile: 'dist/test/searchPanel.js' },
   { ...shared, entryPoints: ['src/webview/syncController.ts'], outfile: 'dist/test/syncController.js' },
   { ...shared, entryPoints: ['src/webview/scrollBlockToCenter.ts'], outfile: 'dist/test/scrollBlockToCenter.js' },
+  { ...shared, entryPoints: ['src/webview/extensions/sourceEdit.ts'], outfile: 'dist/test/sourceEdit.js' },
+  { ...shared, entryPoints: ['src/extension/pandocProbe.ts'], outfile: 'dist/test/pandocProbe.js' },
+  { ...shared, entryPoints: ['src/extension/fileAssociation.ts'], outfile: 'dist/test/fileAssociation.js' },
 ];
 
 for (const build of builds) {
