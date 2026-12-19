@@ -1,6 +1,6 @@
 {
-  "name": "md-live-editor",
-  "displayName": "Markdown Live Editor",
+  "name": "mdman",
+  "displayName": "MDMan Editor",
   "description": "WYSIWYG Markdown editing in VS Code, without rewriting the parts of your file you did not touch.",
   "version": "0.9.6",
   "private": true,
@@ -387,7 +387,7 @@
     "test:integration": "node scripts/build-spell.mjs && node esbuild.mjs && node test/integration/runTest.mjs",
     "pretest": "node scripts/build-spell.mjs && node scripts/build-tests.mjs",
     "package": "node esbuild.mjs --minify && node scripts/check-dist.mjs && node node_modules/@vscode/vsce/vsce package --allow-missing-repository --no-dependencies --readme-path README.md --baseContentUrl https://github.com/charles-xu/md-live-editor/blob/master --baseImagesUrl https://github.com/charles-xu/md-live-editor/raw/master",
-    "install:vsix": "npm run package && code --install-extension md-live-editor-0.9.6.vsix",
+    "install:vsix": "npm run package && code --install-extension mdman-0.9.6.vsix",
     "probe:reveal": "node scripts/probe/reveal-center.mjs",
     "probe:search-edit": "node scripts/probe/search-edit-keeps-panel.mjs",
     "probe:paste-table": "node scripts/probe/paste-table-header.mjs",

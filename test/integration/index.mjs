@@ -11,7 +11,7 @@ import * as path from 'node:path';
 import { SAMPLE, SAMPLE_TOC } from './fixtureContent.mjs';
 import { BISECT } from '../fixtures/diagrams.mjs';
 
-const EXTENSION_ID = 'CharXu.md-live-editor';
+const EXTENSION_ID = 'CharXu.mdman';
 
 function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));

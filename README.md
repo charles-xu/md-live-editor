@@ -1,4 +1,4 @@
-# Markdown Live Editor
+# MDMan Editor
 
 WYSIWYG（所见即所得）Markdown 编辑，跑在 VS Code 里。
 

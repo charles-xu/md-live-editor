@@ -13,7 +13,7 @@
  */
 import * as vscode from 'vscode';
 
-const EXTENSION_ID = 'CharXu.md-live-editor';
+const EXTENSION_ID = 'CharXu.mdman';
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function waitFor(predicate, timeoutMs, label) {
